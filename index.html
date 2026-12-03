@@ -464,7 +464,13 @@ const artistById = id => S.artists.find(a => a.id === id);
 const membersOf = id => S.artists.filter(a => a.parent === id);
 const sourceOf = a => a.parent ? artistById(a.parent) : a;
 const companyOf = a => sourceOf(a)?.company || "Other artists";
-const pageOrder = () => channels().flatMap(c => [c, ...membersOf(c.id)]); // each channel, then its member pages (used where members may be found, like Following and Search)
+/* A "company channel" (kind "label", like Star Music) posts for several groups. It is not an artist itself:
+   the groups and soloists on it are pages found by the names in video titles, and they ARE artists. */
+const isLabel = a => !!a && !a.parent && a.kind === "label";
+const isAct = a => a.parent ? isLabel(artistById(a.parent)) : !isLabel(a);   // is this page listed as an artist?
+const acts = () => S.artists.filter(isAct);
+const memberPages = () => S.artists.filter(a => a.parent && !isAct(a));      // members shown on a group's own channel
+const pageOrder = () => channels().flatMap(c => [...(isLabel(c) ? [] : [c]), ...membersOf(c.id)]); // each channel, then its member pages (used where members may be found, like Following and Search)
 /* Groups and their members. A "member page" borrows its group's channel. A "linked channel" is a member's own YouTube channel
    that you linked to the group on the Manage channels page. Both are shown on the group's page. */
 const linkedTo = id => channels().filter(a => a.memberOf === id);
@@ -474,7 +480,7 @@ const parentCompany = name => S.companies.find(c => c.name === name)?.parent || 
 const subCompanies = name => S.companies.filter(c => c.parent === name).map(c => c.name);
 const companyFamily = name => [name, ...subCompanies(name).flatMap(companyFamily)]; // the company, then its sub-labels, then theirs
 const rootCompany = name => { let n = name, hops = 0; while (parentCompany(n) && hops++ < 50) n = parentCompany(n); return n; };
-const channelsOfCompany = name => channels().filter(a => companyOf(a) === name);
+const channelsOfCompany = name => acts().filter(a => companyOf(a) === name);
 const companyLink = name => `<a href="#/artists/${encodeURIComponent(name)}">${esc(name)}</a>`;
 const sameChannel = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
 /* Each page has a color: the one you typed, or an automatic one from this list. */
@@ -814,12 +820,13 @@ function classify(v) {
 const needsShape = id => Object.values(S.catalog[id]?.videos || {}).some(v => v.tall === undefined);
 /* The artist comes from the channel. The category comes from your correction if there is one, otherwise from the rules. */
 const LEADING_TAGS = /^(\s*\[[^\]]*\])*\s*/; // "[MV] " and similar in front of a title
-/* Does the title start with one of the member's names? Spaces and hyphens don't matter:
-   "EUN JIWON" also matches "Eun Ji-won". */
-function startsWithName(title, names) {
-  const gap = "[^\\p{L}\\p{N}]*";
+/* Does the title carry one of the page's names? mode "start": the title begins with it ("[MV] " tags in front are ignored).
+   mode "any": it appears anywhere as a whole word. Spaces and hyphens don't matter: "EUN JIWON" also matches "Eun Ji-won". */
+function titleHasName(title, names, mode) {
+  const gap = "[^\\p{L}\\p{N}]*", anywhere = mode === "any";
+  const text = anywhere ? title : title.replace(LEADING_TAGS, "");
   return String(names).split(",").map(n => n.normalize("NFKC").replace(/[^\p{L}\p{N}]+/gu, "")).filter(Boolean)
-    .some(n => new RegExp(`^${gap}${[...n].join(gap)}(?![a-z0-9])`, "iu").test(title.replace(LEADING_TAGS, "")));
+    .some(n => new RegExp(`${anywhere ? "(?<![\\p{L}\\p{N}])" : "^" + gap}${[...n].join(gap)}(?![a-z0-9])`, "iu").test(text));
 }
 function buildLibrary() {
   if (libCache) return libCache;
@@ -828,9 +835,13 @@ function buildLibrary() {
     const list = Object.values(S.catalog[src.id]?.videos || {}).filter(v => v.priv !== "private")
       .map(v => ({ ...v, source: src, category: S.overrides[v.id]?.cat || classify(v) }))
       .sort((a, b) => b.pub - a.pub);
-    byArtist.set(src.id, list);
-    for (const m of membersOf(src.id)) byArtist.set(m.id, list.filter(v => startsWithName(v.t, m.titleNames || m.name)));
-    list.forEach(v => { all.push(v); byId.set(v.id, v); });
+    const hit = (v, m) => titleHasName(v.t, m.titleNames || m.name, m.match);
+    const pages = membersOf(src.id), onLabel = isLabel(src);
+    if (onLabel) for (const v of list) v.act = pages.find(m => hit(v, m)); // which group or artist this video is about
+    const shown = onLabel && !src.showAll ? list.filter(v => v.act) : list; // a company channel keeps only the videos that name one of its artists
+    byArtist.set(src.id, shown);
+    for (const m of pages) byArtist.set(m.id, list.filter(v => hit(v, m)));
+    shown.forEach(v => { all.push(v); byId.set(v.id, v); });
   }
   all.sort((a, b) => b.pub - a.pub);
   return libCache = { all, byArtist, byId, collections: new Map() };
@@ -948,7 +959,9 @@ function cleanArtists(list) {
     for (const [k, max] of Object.entries(TEXT_FIELDS)) { const text = str(a[k], max).trim(); if (text) rec[k] = text; }
     for (const k of ["bannerUrl", "avatarUrl"]) if (safeHttps(a[k])) rec[k] = safeHttps(a[k]);
     if (/^#[0-9a-f]{6}$/i.test(str(a.color, 7).trim())) rec.color = str(a.color, 7).trim();
-    if (!extra.parent && (a.kind === "solo" || a.kind === "group")) rec.kind = a.kind;
+    if (a.kind === "solo" || a.kind === "group" || (!extra.parent && a.kind === "label")) rec.kind = a.kind;
+    if (extra.parent && a.match === "any") rec.match = "any";
+    if (!extra.parent && a.kind === "label" && a.showAll === true) rec.showAll = true;
     out.push(rec); seen.add(a.id);
   };
   for (const a of entries) {
@@ -1282,15 +1295,17 @@ const off = () => busy ? "disabled" : "";
 const artistLink = a => `#/artist/${a.id}`;
 /* YouTube's banner address needs a width added to arrive in a large size. */
 const wide = url => url && !url.includes("=") ? `${url}=w2120` : url || "";
+/* The group a video is about: the matched page on a company channel, otherwise the channel itself. */
+const whoOf = v => v.act || v.source;
 const avatarOf = a => a.avatarUrl || (a.parent ? "" : S.catalog[a.id]?.info?.avatar || "");
 const picture = (url, cls) => url ? `<img class="${cls}" src="${esc(url)}" alt="">` : "";
 const videoCount = a => buildLibrary().byArtist.get(a.id)?.length || 0;
-const companyNames = () => [...new Set([...channels().map(companyOf), ...S.companies.map(c => c.name)])];
+const companyNames = () => [...new Set([...acts().map(companyOf), ...channels().map(companyOf), ...S.companies.map(c => c.name)])];
 const topCompanies = () => companyNames().filter(c => !parentCompany(c));
 
 function videoRow(v, { current = "", edit = false, by = "", artist = false, from = null, forget = "", stamps = null } = {}) {
   const link = esc(watchLink(v.id, from));
-  const details = [by || (artist ? v.source.name : ""), v.vc ? `${fmtViews(v.vc)} views` : "", stamps?.get(v.id) || (v.pub ? ago(v.pub) : ""), v.emb ? "" : "YouTube only"].filter(Boolean).join(" · ");
+  const details = [by || (artist ? whoOf(v).name : ""), v.vc ? `${fmtViews(v.vc)} views` : "", stamps?.get(v.id) || (v.pub ? ago(v.pub) : ""), v.emb ? "" : "YouTube only"].filter(Boolean).join(" · ");
   const auto = edit ? classify(v) : "";
   const mile = milestoneOf(v.vc);
   const menu = edit ? `<details class="menu"><summary aria-label="Options for ${esc(v.t)}">⋮</summary><div class="pop">
@@ -1323,25 +1338,25 @@ function featured(lib) {
   const mvs = lib.all.filter(v => v.category === "mv" && v.th).slice(0, 5), picks = mvs.length ? mvs : lib.all.filter(v => v.th).slice(0, 5);
   if (!picks.length) return "";
   const at = heroIndex % picks.length, v = picks[at];
-  return `<section class="feature" aria-label="Featured release (swipe sideways for the next one)" data-count="${picks.length}" style="--accent:${accentOf(v.source)}"><img src="${esc(v.th)}" alt="" draggable="false">
-    <div class="body"><h1>${esc(v.source.name)}</h1><p>${esc(v.t)}</p><a class="button play" href="${esc(watchLink(v.id))}">▶ Play now</a></div>
+  return `<section class="feature" aria-label="Featured release (swipe sideways for the next one)" data-count="${picks.length}" style="--accent:${accentOf(whoOf(v))}"><img src="${esc(v.th)}" alt="" draggable="false">
+    <div class="body"><h1>${esc(whoOf(v).name)}</h1><p>${esc(v.t)}</p><a class="button play" href="${esc(watchLink(v.id))}">▶ Play now</a></div>
     ${picks.length > 1 ? `<div class="dots">${picks.map((_, i) => `<button data-act="slide" data-n="${i}" aria-label="Show featured video ${i + 1}" aria-current="${i === at}"></button>`).join("")}</div>` : ""}</section>`;
 }
 /* A scrolling strip of the artists' names. Hidden from screen readers, because it only decorates. */
 /* "SB19 Official" is shown as "SB19": a trailing "Official" (or "Official Channel") is dropped from names in the strip. */
 const plainName = n => String(n).replace(/[\s_-]*official(?:[\s_-]*(?:channel|youtube|page))?\s*$/i, "").trim() || String(n);
-const ticker = () => { const names = [...new Set(channels().map(a => plainName(a.name)))]; if (!names.length) return "";
+const ticker = () => { const names = [...new Set(acts().map(a => plainName(a.name)))]; if (!names.length) return "";
   const words = names.join(" ✶ ") + " ✶ ";
   return `<div class="ticker" aria-hidden="true"><div class="track"><span>${esc(words)}</span><span>${esc(words)}</span></div></div>`; };
 /* One row of a ranking: a big number, the picture, and the details. */
 const chartRow = (v, rank) => `<li><span class="rank">${rank}</span><a class="thumb" href="${esc(watchLink(v.id))}" tabindex="-1">${v.th ? `<img loading="lazy" src="${esc(v.th)}" alt="">` : ""}</a>
-  <div class="info"><a href="${esc(watchLink(v.id))}">${esc(v.t)}</a><div class="muted">${esc(v.source.name)} · <b>${fmtViews(v.vc)} views</b>${v.pub ? " · " + ago(v.pub) : ""}</div></div></li>`;
+  <div class="info"><a href="${esc(watchLink(v.id))}">${esc(v.t)}</a><div class="muted">${esc(whoOf(v).name)} · <b>${fmtViews(v.vc)} views</b>${v.pub ? " · " + ago(v.pub) : ""}</div></div></li>`;
 /* Featured artists: four at a time, and a new four every 3 minutes. The pick follows the clock, so it needs no storage
    and every visitor sees the same four. With four artists or fewer, all of them show. */
 const FEATURE_COUNT = 4, FEATURE_EVERY = 3 * 60 * 1000;
 const featureSlot = () => Math.floor(Date.now() / FEATURE_EVERY);
 function featuredArtists(pages) {
-  const list = pages.filter(a => !a.parent);
+  const list = pages;
   if (!list.length) return "";
   const start = (featureSlot() * FEATURE_COUNT) % list.length;
   const four = list.length <= FEATURE_COUNT ? list : Array.from({ length: FEATURE_COUNT }, (_, i) => list[(start + i) % list.length]);
@@ -1351,10 +1366,10 @@ let shownSlot = featureSlot();
 setInterval(() => { // swap the four in place, only while Home is open
   const box = document.getElementById("featured-artists");
   if (!box || featureSlot() === shownSlot) return;
-  shownSlot = featureSlot(); box.innerHTML = featuredArtists(channels());
+  shownSlot = featureSlot(); box.innerHTML = featuredArtists(acts());
 }, 10000);
 function viewHome() {
-  const lib = buildLibrary(), pages = channels(), followed = pageOrder().filter(a => S.follows.includes(a.id)); // member pages can be followed, but are not listed as artists
+  const lib = buildLibrary(), pages = acts(), followed = pageOrder().filter(a => S.follows.includes(a.id)); // member pages can be followed, but are not listed as artists
   const following = followed.length ? `<h2>Following</h2>${tiles(followed)}` : "";
   if (!lib.all.length) return heading("PPOP HUB") + notice() + following + (pages.length ? `<h2>Artists</h2>${tiles(pages)}` : "") +
     emptyNote(!pages.length ? "No channels yet.\nSave your API key in Settings, then add a channel on the Manage channels page." : isAdmin()
@@ -1382,7 +1397,7 @@ function viewArtists(company) {
     return heading(company) + `<p>${up ? `Part of ${companyLink(up)} · ` : ""}<a href="#/companies">All companies</a></p>` +
       (names.length && (body.trim() || subCompanies(company).length) ? body : emptyNote("No artists here yet."));
   }
-  const solos = S.artists.filter(a => a.parent);
+  const solos = memberPages();
   return heading("Artists") + (known.map(c => channelsOfCompany(c).length ? `<h2>${companyLink(c)}</h2>${section(c)}` : "").join("") || emptyNote("No artists here yet.")) +
     (solos.length ? `<h2>Members and soloists</h2>${tiles(solos)}` : "");
 }
@@ -1401,8 +1416,8 @@ function viewVideos(tab, order) {
 const releaseCards = items => `<div class="cards">${items.map(({ a, col }) =>
   `<a href="#/collection/${a.id}/${encodeURIComponent(col.key)}">${col.cover ? `<span class="thumb"><img loading="lazy" src="${esc(col.cover)}" alt=""></span>` : ""}<b>${esc(col.name)}</b><span class="muted">${esc(a.name)} · ${col.kind} · ${count(col.videos.length, "video")}</span></a>`).join("")}</div>`;
 function viewExplore() {
-  const groups = channels().filter(a => a.kind !== "solo"), solos = [...channels().filter(a => a.kind === "solo"), ...S.artists.filter(a => a.parent)];
-  const releases = channels().flatMap(a => collectionsFor(a.id).map(col => ({ a, col }))).sort((x, y) => y.col.latest - x.col.latest).slice(0, 9);
+  const groups = acts().filter(a => a.kind !== "solo"), solos = [...acts().filter(a => a.kind === "solo"), ...memberPages()];
+  const releases = acts().flatMap(a => collectionsFor(a.id).map(col => ({ a, col }))).sort((x, y) => y.col.latest - x.col.latest).slice(0, 9);
   return `${heading("Explore")}${notice()}<p class="muted">Companies, groups, soloists and releases.</p>
     <h2>Companies</h2>${topCompanies().length ? companyTiles() : emptyNote("No companies yet.")}
     <h2>Groups</h2>${groups.length ? tiles(groups) : emptyNote("No groups yet.")}
@@ -1421,13 +1436,13 @@ function viewCharts(tab) {
   const top = [...pool].sort((a, b) => b.vc - a.vc).slice(0, 20);
   const hot = [...pool].filter(v => v.pub >= Date.now() - 90 * 864e5).sort((a, b) => b.vc - a.vc).slice(0, 5);
   const tiers = TIERS.map(([min, label], i) => ({ label, list: pool.filter(v => v.vc >= min && (i === 0 || v.vc < TIERS[i - 1][0])).sort((a, b) => b.vc - a.vc) })).filter(x => x.list.length);
-  const board = channels().map(a => { const mine = (lib.byArtist.get(a.id) || []).filter(v => v.category !== "short" || t === "short");
+  const board = acts().map(a => { const mine = (lib.byArtist.get(a.id) || []).filter(v => v.category !== "short" || t === "short");
     return { a, total: mine.reduce((n, v) => n + v.vc, 0), n: mine.length, best: [...mine].sort((x, y) => y.vc - x.vc)[0] }; }).filter(x => x.total > 0).sort((x, y) => y.total - x.total);
   return `${heading("Charts")}${tabs}${note}
     <h2>Top videos</h2><ol class="chart">${top.map((v, i) => chartRow(v, i + 1)).join("")}</ol>
     ${hot.length ? `<h2>Hot right now</h2><p class="muted">The most viewed uploads from the last 90 days.</p><ol class="chart">${hot.map((v, i) => chartRow(v, i + 1)).join("")}</ol>` : ""}
     ${tiers.length ? `<h2>Milestone club</h2>${tiers.map(x => `<div class="tier"><span class="big">${x.label}+ views</span> <span class="muted">${count(x.list.length, "video")}</span>
-      <div class="chips">${x.list.slice(0, 6).map(v => `<a href="${esc(watchLink(v.id))}">${esc(v.source.name)}: ${esc(v.t.length > 44 ? v.t.slice(0, 42) + "…" : v.t)}</a>`).join("")}</div></div>`).join("")}` : ""}
+      <div class="chips">${x.list.slice(0, 6).map(v => `<a href="${esc(watchLink(v.id))}">${esc(whoOf(v).name)}: ${esc(v.t.length > 44 ? v.t.slice(0, 42) + "…" : v.t)}</a>`).join("")}</div></div>`).join("")}` : ""}
     ${board.length ? `<h2>Artist leaderboard</h2><ol class="chart board">${board.map(({ a, total, n, best }, i) => `<li><span class="rank">${i + 1}</span>${picture(avatarOf(a), "avatar") || "<span></span>"}
       <div class="info"><a href="${artistLink(a)}">${esc(a.name)}</a><div class="muted"><b>${fmtViews(total)} views</b> across ${count(n, "video")}${best ? ` · top: ${esc(best.t.length > 40 ? best.t.slice(0, 38) + "…" : best.t)}` : ""}</div></div></li>`).join("")}</ol>` : ""}`;
 }
@@ -1437,11 +1452,11 @@ function viewCharts(tab) {
    most recently active first. */
 function relatedTo(artist) {
   const lib = buildLibrary(), newest = a => lib.byArtist.get(a.id)?.[0]?.pub || 0, src = sourceOf(artist);
-  const group = artist.parent ? src : artist.memberOf ? artistById(artist.memberOf) : null; // the group this page belongs to, if any
+  const group = artist.parent && !isAct(artist) ? src : artist.memberOf ? artistById(artist.memberOf) : null; // the group this page belongs to, if any
   const top = group || artist, inFamily = new Set([artist.id, top.id, ...allMembersOf(top.id).map(m => m.id)]);
   const siblings = group ? [group, ...allMembersOf(group.id).filter(m => m.id !== artist.id)] : []; // members already shown on the group's own page are not repeated there
   const co = companyOf(top);
-  const company = src.company ? channels().filter(a => !inFamily.has(a.id) && companyFamily(rootCompany(co)).includes(companyOf(a)))
+  const company = src.company ? acts().filter(a => !inFamily.has(a.id) && companyFamily(rootCompany(co)).includes(companyOf(a)))
     .sort((a, b) => (companyOf(b) === co) - (companyOf(a) === co) || newest(b) - newest(a)) : [];
   return [...siblings, ...company];
 }
@@ -1473,16 +1488,16 @@ function viewChannel(id, tab, order) {
   const stickers = (artist.members || "").split(",").map(s => s.trim()).filter(Boolean);
   const tabLink = (key, label, n) => `<a href="#/artist/${id}/${key}/${sort}">${key === group ? `<b>${label} (${n})</b>` : `${label} (${n})`}</a>`;
   const nothing = !isAdmin() ? "No videos here yet." : artist.parent
-    ? `No videos found for ${artist.name} yet.\nThey appear here after the ${src.name} channel is synced, when a video title starts with one of: ${artist.titleNames || artist.name}.`
+    ? `No videos found for ${artist.name} yet.\nThey appear here after the ${src.name} channel is synced, when a video title ${artist.match === "any" ? "contains" : "starts with"} one of: ${artist.titleNames || artist.name}.`
     : "No videos here yet.\nPress \"Sync new videos\" above.";
   const facts = [
-    artist.parent ? ["Part of", `<a href="${artistLink(src)}">${esc(src.name)}</a>`]
+    artist.parent ? [isAct(artist) ? "Videos on" : "Part of", `<a href="${artistLink(src)}">${esc(src.name)}</a>`]
       : artist.memberOf && artistById(artist.memberOf) ? ["Part of", `<a href="${artistLink(artistById(artist.memberOf))}">${esc(artistById(artist.memberOf).name)}</a>`] : null,
     src.company ? ["Company", companyLink(src.company) + (parentCompany(src.company) ? `, part of ${companyLink(parentCompany(src.company))}` : "")] : null,
     artist.debut ? ["Debut", esc(artist.debut)] : null
   ].filter(Boolean);
   return `<section class="hero" style="--accent:${accentOf(artist)}">${picture(banner, "banner")}
-      <div class="hero-body"><p class="kicker">${artist.kind === "solo" ? "Soloist" : artist.parent ? "Member" : "Artist profile"}</p>
+      <div class="hero-body"><p class="kicker">${isLabel(artist) ? "Company channel" : artist.kind === "solo" ? "Soloist" : artist.parent && !isAct(artist) ? "Member" : isAct(artist) && artist.parent ? "Group" : "Artist profile"}</p>
         <div class="who">${picture(avatarOf(artist), "avatar")}${heading(artist.name)}</div>
         ${artist.tagline ? `<p class="tagline">${esc(artist.tagline)}</p>` : ""}${artist.intro ? `<p class="text">${esc(artist.intro)}</p>` : ""}
         ${stickers.length ? `<div class="stickers">${stickers.map((m, i) => `<span class="sticker" style="--r:${(i % 5) * 1.6 - 3.2}deg">${esc(m)}</span>`).join("")}</div>` : ""}
@@ -1502,7 +1517,7 @@ function viewChannel(id, tab, order) {
       ${about || facts.length ? `<div class="side"><h2>About ${esc(artist.name)}</h2>
         ${about.length > 220 ? `<p class="text">${esc(about.slice(0, 200))}…</p><details><summary>View More</summary><p class="text">${esc(about)}</p></details>` : about ? `<p class="text">${esc(about)}</p>` : ""}
         ${facts.length ? `<dl>${facts.map(([k, v]) => `<dt class="muted">${k}</dt><dd>${v}</dd>`).join("")}</dl>` : ""}</div>` : ""}
-      ${!artist.parent && allMembersOf(id).length ? `<div class="side"><h2>Member pages</h2>${people(allMembersOf(id))}</div>` : ""}
+      ${!artist.parent && allMembersOf(id).length ? `<div class="side"><h2>${isLabel(artist) ? "Groups and artists" : "Member pages"}</h2>${people(allMembersOf(id))}</div>` : ""}
       ${related.length ? `<div class="side"><h2>Related Artists</h2>${people(related.slice(0, 4))}${related.length > 4 ? `<p><a href="#/artists/${encodeURIComponent(rootCompany(companyOf(artist.parent ? src : artist)))}">View All →</a></p>` : ""}</div>` : ""}
     </aside></div>`;
 }
@@ -1525,7 +1540,7 @@ function viewWatch(vid, artistId, group, sort) {
   const { list, prev, next } = queueFor(vid), i = list.findIndex(x => x.id === vid);
   const fromLibrary = fits && artistId === "me", fromAll = fits && artistId === "all";
   if (!(fromLibrary && group === "l:history")) recordWatch(vid); // watching from the history list must not reshuffle it under you
-  const artist = fits && !fromLibrary && !fromAll ? artistById(artistId) : v.source, inCollection = playing?.group.startsWith("c:"), inPlaylist = playing?.group.startsWith("p:");
+  const artist = fits && !fromLibrary && !fromAll ? artistById(artistId) : whoOf(v), inCollection = playing?.group.startsWith("c:"), inPlaylist = playing?.group.startsWith("p:");
   const part = playing ? playing.group : v.category;
   const back = fromLibrary
     ? `<a href="${part.startsWith("l:pl:") ? `#/library/playlists/${encodeURIComponent(part.slice(5))}` : `#/library/${part.slice(2)}`}">My Library: ${esc(part.startsWith("l:pl:") ? playlistOf(part.slice(5))?.name || "playlist" : LIB_TABS[part.slice(2)] || "")}</a>`
@@ -1580,7 +1595,7 @@ function runSearch(s) {
   /* A name also matches when the whole name is part of what you typed: "bini dance practice" finds the artist BINI. */
   const named = text => { const n = plain(text); return n.length > 4 && q.includes(n); };
   lib.hay ||= new Map(); // each video's searchable text is built once and kept until the catalog changes
-  const hayOf = v => { let h = lib.hay.get(v.id); if (h === undefined) { h = norm(`${v.t} ${v.source.name} ${companyOf(v.source)} ${CATEGORIES[v.category]}`); lib.hay.set(v.id, h); } return h; };
+  const hayOf = v => { let h = lib.hay.get(v.id); if (h === undefined) { h = norm(`${v.t} ${whoOf(v).name} ${companyOf(v.source)} ${CATEGORIES[v.category]}`); lib.hay.set(v.id, h); } return h; };
   const since = DATE_RANGES[s.date][1] ? Date.now() - DATE_RANGES[s.date][1] * 864e5 : 0;
   const onPage = s.artist ? new Set((lib.byArtist.get(s.artist) || []).map(v => v.id)) : null;
   const videos = lib.all.filter(v => hits(hayOf(v)) && (!s.cats.length || s.cats.includes(v.category)) && (!onPage || onPage.has(v.id))
@@ -1727,14 +1742,15 @@ const FIELD_LABELS = { tagline: "Tagline (the headline under the name)", intro: 
   debut: "Debut date", members: "Members (separate with commas)", bannerUrl: "Banner image link (https, empty = YouTube banner)", avatarUrl: "Profile image link (https)" };
 const input = (name, label, value = "", extra = "") => `<label class="field">${label}<input name="${name}" value="${esc(value)}" ${extra}></label>`;
 const area = (name, label, value = "", extra = "") => `<label class="field">${label}<textarea name="${name}" rows="3" ${extra}>${esc(value)}</textarea></label>`;
-const kindField = v => `<label class="field">Type<select name="kind"><option value="group" ${v !== "solo" ? "selected" : ""}>Group</option><option value="solo" ${v === "solo" ? "selected" : ""}>Soloist</option></select></label>`;
+const kindField = (v, canBeLabel = false) => `<label class="field">Type<select name="kind"><option value="group" ${v !== "solo" && v !== "label" ? "selected" : ""}>Group</option><option value="solo" ${v === "solo" ? "selected" : ""}>Soloist</option>${canBeLabel ? `<option value="label" ${v === "label" ? "selected" : ""}>Company channel (posts for several groups)</option>` : ""}</select></label>`;
 const colorField = v => input("color", "Page color (like #ff2e88, empty = automatic)", v || "", 'placeholder="#ff2e88" maxlength="7"');
-const profileFields = a => (a.parent ? "" : kindField(a.kind)) + colorField(a.color) +
+const profileFields = a => (a.parent ? (isAct(a) ? kindField(a.kind) : "") : kindField(a.kind, true)) + colorField(a.color) +
   Object.entries(FIELD_LABELS).map(([k, label]) => k === "intro" || k === "about" ? area(k, label, a[k]) : input(k, label, a[k])).join("");
 const companyField = value => input("company", "Company", value, 'list="companies"') +
   `<datalist id="companies">${[...new Set([...channels().map(a => a.company), ...S.companies.map(c => c.name)].filter(Boolean))].map(c => `<option value="${esc(c)}"></option>`).join("")}</datalist>`;
 const parentField = value => `<label class="field">Which channel are the videos on?<select name="parent">${channels().map(c => `<option value="${c.id}" ${c.id === value ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>`;
-const namesField = value => input("titleNames", "Names that their video titles start with (separate with commas)", value, 'placeholder="PABLO, Pablo"');
+const namesField = value => input("titleNames", "Names to look for in their video titles (separate with commas)", value, 'placeholder="WRIVE, PABLO"');
+const matchField = v => `<label class="field">Where in the title is the name?<select name="match"><option value="any" ${v === "any" ? "selected" : ""}>Anywhere in the title (whole word)</option><option value="start" ${v !== "any" ? "selected" : ""}>At the start of the title</option></select></label>`;
 const needKey = () => heading("Manage channels") + emptyNote("This page is only available in the browser that holds your API key.\nOpen Settings and save your key first.");
 
 /* The companies a company may sit under: every company except itself and its own sub-labels. */
@@ -1761,10 +1777,12 @@ function viewManage() {
       ${area("channel", `Channel links, @handles, channel IDs or names, separated by commas (up to ${MAX_BATCH} at once)`, S.batchLeft || "", 'required placeholder="https://www.youtube.com/@bgyoofficial, @officialsb19"')}
       <p class="muted">A plain name is tried as a handle ("Baby Monster" becomes @BabyMonster) and the result is shown so you can check it. If a name isn't found, paste the channel's link.\nEach channel costs 1 YouTube quota unit to check.</p>
       ${companyField(S.batchCompany || "")}
+      <label class="field"><span><input type="checkbox" name="islabel"> These are company channels (they post for several groups; add the groups below afterwards)</span></label>
       <details><summary>Only when adding ONE channel: its name and page details (optional)</summary>${input("name", "Name (empty = the channel's name)")}${profileFields({})}</details>
       <p><button>Add channels</button></p></fieldset></form>
-    ${channels().length ? `<form data-form="member"><fieldset ${off()}><legend>Add a member page (solo videos on a group's channel)</legend>
-      ${parentField("")}${input("name", "Member's name", "", "required")}${namesField("")}<p><button>Add member page</button></p></fieldset></form>` : ""}
+    ${channels().length ? `<form data-form="member"><fieldset ${off()}><legend>Add a group or artist on a company channel (or a member page on a group's channel)</legend>
+      <p class="muted">For a company channel like Star Music: pick it, type the group's name, and every video whose title has that name goes on the group's page.</p>
+      ${parentField("")}${input("name", "Group or artist name", "", "required")}${kindField("group")}${namesField("")}${matchField("any")}<p><button>Add page</button></p></fieldset></form>` : ""}
     ${companyManager()}
     ${channels().map(c => `<h2><a href="${artistLink(c)}">${esc(c.name)}</a></h2><p class="muted">${esc(c.company || "No company set")}</p>${channelControls(c)}${groupField(c)}
       <div class="bar"><button data-act="remove" data-id="${c.id}" ${off()}>Remove channel</button></div>
@@ -1777,7 +1795,8 @@ function viewEdit(id) {
   return `${heading(`Edit ${a.name}`)}
     <form data-form="edit" data-id="${id}"><fieldset ${off()}>
       ${input("name", "Name", a.name, "required")}
-      ${a.parent ? parentField(a.parent) + namesField(a.titleNames) : input("channel", "Channel link, @handle or channel ID", a.channel, "required") + companyField(a.company)}
+      ${a.parent ? parentField(a.parent) + namesField(a.titleNames) + matchField(a.match) : input("channel", "Channel link, @handle or channel ID", a.channel, "required") + companyField(a.company)}
+      ${isLabel(a) ? `<label class="field"><span><input type="checkbox" name="showAll" ${a.showAll ? "checked" : ""}> Also show videos that name none of its groups</span></label>` : ""}
       ${profileFields(a)}
       <p><button>Save</button> <a href="#/manage">Cancel</a></p></fieldset></form>`;
 }
@@ -1943,7 +1962,8 @@ async function addChannels(fields) {
   const entries = splitEntries(fields.channel);
   if (!entries.length) return toast("Enter at least one channel link, @handle or name.");
   if (entries.length > MAX_BATCH) return toast(`You entered ${entries.length} channels, but one batch can hold at most ${MAX_BATCH}.\nNothing was added. Split them into smaller batches.`);
-  const one = entries.length === 1, details = one ? fields : { company: fields.company }; // name and page details only make sense for one channel
+  const one = entries.length === 1, details = one ? { ...fields } : { company: fields.company };
+  if (fields.islabel) details.kind = "label"; // name and page details only make sense for one channel
   const added = [], failed = [], seen = new Set();
   let halted = false;
   busy = true; cancelSync = false; unlockForms();
@@ -1984,6 +2004,7 @@ async function saveEdit(id, fields) {
   const old = artistById(id);
   if (!old || !fields.name.trim()) return toast("Please enter a name.");
   const record = { ...fields, id };
+  if (isLabel(old) || fields.kind === "label") record.showAll = fields.showAll === "on";
   if (!old.parent && old.memberOf) record.memberOf = old.memberOf; // the form has no field for it, so keep the link
   if (["bannerUrl", "avatarUrl"].some(k => fields[k].trim() && !safeHttps(fields[k]))) return toast("Image links must start with https://\nNothing was changed.");
   if (fields.color.trim() && !/^#[0-9a-f]{6}$/i.test(fields.color.trim())) return toast("The page color must look like #ff2e88 (a # and six letters or digits).\nNothing was changed.");
