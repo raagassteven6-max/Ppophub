@@ -134,7 +134,7 @@ a.thumb:hover { transform: translate(-2px, -2px) rotate(-.6deg); box-shadow: 7px
 .tile { position: relative; display: block; aspect-ratio: 4 / 5; border-radius: 6px; overflow: hidden; color: #fff; text-decoration: none; background: var(--accent); border: 4px solid var(--line); box-shadow: 6px 6px 0 var(--sh); transform: rotate(-1.2deg); transition: transform .2s, box-shadow .2s; }
 .tile:nth-child(even) { transform: rotate(1deg); } .tile:nth-child(3n) { transform: rotate(-.5deg); }
 .tile:hover { transform: rotate(0) scale(1.04); box-shadow: 9px 9px 0 var(--sh); z-index: 2; }
-.tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; mix-blend-mode: multiply; filter: saturate(1.25) contrast(1.05); }
+.tile img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .tile .label { position: absolute; inset: auto 0 0; padding: 38px 10px 10px; background: linear-gradient(to top, #000c, #0000); display: flex; flex-direction: column; gap: 4px; align-items: flex-start; }
 .tile b { font: 400 19px/1.05 var(--display); text-transform: uppercase; overflow-wrap: break-word; background: var(--yellow); color: #14101f; padding: 3px 8px 1px; border: 2px solid #14101f; transform: rotate(-2deg); max-width: 100%; }
 .tile span span { font-size: 12.5px; font-weight: 700; text-shadow: 0 1px 4px #000; }
@@ -155,12 +155,20 @@ a.thumb:hover { transform: translate(-2px, -2px) rotate(-.6deg); box-shadow: 7px
 .ticker span { font: 400 20px/1 var(--display); text-transform: uppercase; padding: 10px 18px 8px; white-space: nowrap; }
 @keyframes tick { to { transform: translateX(-50%); } }
 .feature { position: relative; min-height: 380px; border: 4px solid var(--line); border-radius: 22px; overflow: hidden; display: flex; align-items: flex-end; color: #fff; background: var(--accent); box-shadow: 9px 9px 0 var(--sh); }
-.feature > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; mix-blend-mode: multiply; }
-.feature::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to top, #14101ff0 0, #14101fa0 40%, #0000 80%); }
+.feature > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; -webkit-user-drag: none; user-select: none; }
+.feature::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to top, #14101fd9 0, #14101f66 32%, #0000 62%); }
 .feature .body { position: relative; z-index: 2; padding: 28px; max-width: 760px; }
 .feature .body p { margin: 4px 0 16px; font-weight: 600; }
 .feature .kicker { display: inline-block; background: var(--yellow); color: #14101f; border: 2px solid #14101f; padding: 3px 12px; font-weight: 800; font-size: 13px; transform: rotate(-3deg); margin: 0 0 8px; }
 .feature h1 { color: #fff; font-size: clamp(40px, 8vw, 104px); line-height: .92; margin: 4px 0; text-shadow: 4px 4px 0 #14101f; }
+.feature { touch-action: pan-y; cursor: grab; }
+.feature.slide-l { animation: slidel .35s ease-out; } .feature.slide-r { animation: slider .35s ease-out; }
+@keyframes slidel { from { transform: translateX(60px); opacity: .3; } to { transform: none; opacity: 1; } }
+@keyframes slider { from { transform: translateX(-60px); opacity: .3; } to { transform: none; opacity: 1; } }
+.pastebtn { padding: 6px 12px; font-size: 13px; align-self: flex-start; margin: 4px 0 0; }
+.bar .pastebtn { align-self: center; margin: 0; }
+.search .pastebtn { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); margin: 0; }
+
 .dots { position: absolute; z-index: 3; right: 20px; bottom: 20px; display: flex; gap: 8px; align-items: center; margin: 0; }
 .dots button { padding: 0; width: 14px; height: 14px; border-radius: 50%; background: #fff6; border: 2px solid #fff; box-shadow: none; }
 .dots button[aria-current="true"] { background: var(--yellow); width: 32px; border-radius: 8px; }
@@ -169,8 +177,8 @@ a.thumb:hover { transform: translate(-2px, -2px) rotate(-.6deg); box-shadow: 7px
 .hero { position: relative; min-height: 400px; display: flex; align-items: flex-end; margin: 0 calc(var(--pad) * -1); overflow: hidden; color: #fff;
   background: linear-gradient(135deg, var(--accent), #14101f 85%);
   clip-path: polygon(0 0, 100% 0, 100% 94%, 97% 97%, 94% 93%, 90% 97%, 86% 94%, 82% 98%, 78% 94%, 73% 97%, 69% 93%, 64% 97%, 60% 94%, 55% 98%, 51% 94%, 46% 97%, 42% 93%, 37% 97%, 33% 94%, 28% 98%, 24% 94%, 19% 97%, 15% 93%, 10% 97%, 6% 94%, 3% 97%, 0 94%); }
-.banner { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; mix-blend-mode: multiply; }
-.hero::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to top, #14101ff2 0, #14101fa8 38%, #0000 80%); }
+.banner { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.hero::before { content: ""; position: absolute; inset: 0; z-index: 1; background: linear-gradient(to top, #14101fd9 0, #14101f66 32%, #0000 62%); }
 .hero-body { position: relative; z-index: 2; padding: 36px var(--pad) 52px; max-width: 880px; }
 .hero .kicker { display: inline-block; background: var(--yellow); color: #14101f; border: 2px solid #14101f; padding: 3px 12px; font-weight: 800; font-size: 13px; transform: rotate(-3deg); margin: 0; }
 .who { display: flex; align-items: center; gap: 14px; }
@@ -226,7 +234,7 @@ a.thumb:hover { transform: translate(-2px, -2px) rotate(-.6deg); box-shadow: 7px
 /* ----- search ----- */
 .topbar .search { position: relative; display: flex; flex: 1; max-width: 720px; margin-right: auto; }
 .search svg { position: absolute; left: 16px; top: 50%; width: 20px; height: 20px; margin-top: -10px; fill: none; stroke: var(--text); stroke-width: 2; stroke-linecap: round; pointer-events: none; }
-.search input { width: 100%; border-radius: 999px; padding: 12px 18px 12px 46px; box-shadow: 3px 3px 0 var(--sh); }
+.search input { width: 100%; border-radius: 999px; padding: 12px 84px 12px 46px; box-shadow: 3px 3px 0 var(--sh); }
 .results { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 28px; align-items: start; margin-top: 4px; }
 .results > aside { position: sticky; top: 12px; }
 .filters summary { cursor: pointer; list-style: none; } .filters summary::-webkit-details-marker { display: none; }
@@ -1315,7 +1323,7 @@ function featured(lib) {
   const mvs = lib.all.filter(v => v.category === "mv" && v.th).slice(0, 5), picks = mvs.length ? mvs : lib.all.filter(v => v.th).slice(0, 5);
   if (!picks.length) return "";
   const at = heroIndex % picks.length, v = picks[at];
-  return `<section class="feature" aria-label="Featured release" style="--accent:${accentOf(v.source)}"><img src="${esc(v.th)}" alt="">
+  return `<section class="feature" aria-label="Featured release (swipe sideways for the next one)" data-count="${picks.length}" style="--accent:${accentOf(v.source)}"><img src="${esc(v.th)}" alt="" draggable="false">
     <div class="body"><p class="kicker">New &amp; loud</p><h1>${esc(v.source.name)}</h1><p>${esc(v.t)}</p><a class="button play" href="${esc(watchLink(v.id))}">▶ Play now</a></div>
     ${picks.length > 1 ? `<div class="dots">${picks.map((_, i) => `<button data-act="slide" data-n="${i}" aria-label="Show featured video ${i + 1}" aria-current="${i === at}"></button>`).join("")}</div>` : ""}</section>`;
 }
@@ -1811,8 +1819,44 @@ function route() {
     $("#app").innerHTML = Object.hasOwn(screens, page || "") ? screens[page || ""]() : notFound();
   } catch (e) { console.error(e); $("#app").innerHTML = emptyNote("This page could not be displayed.\nGo back home and try again."); }
   const box = $("#q"); if (box && document.activeElement !== box) box.value = page === "search" ? parseSearch(path.slice(2)).q : "";
+  addPasteButtons();
   $("#snapnote").textContent = S.snapshotAt ? `Catalog published ${new Date(S.snapshotAt).toLocaleDateString()}.` : "";
 }
+/* Paste buttons: every text box gets one, so nothing on the site needs typing. */
+function addPasteButtons() {
+  document.querySelectorAll("input, textarea").forEach(el => {
+    if (el.dataset.paste || el.readOnly || el.hidden) return;
+    if (el.tagName === "INPUT" && !["text", "search", "password", "url", "email", ""].includes(el.type)) return;
+    el.dataset.paste = "1";
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "pastebtn"; b.textContent = "Paste"; b.setAttribute("aria-label", "Paste from clipboard into this box");
+    b.addEventListener("click", async () => {
+      try {
+        const text = (await navigator.clipboard.readText()).trim();
+        if (!text) return toast("The clipboard is empty.\nCopy something first, then press Paste.");
+        el.value = el.tagName === "INPUT" ? text.split(/\r?\n/)[0] : text;
+        el.dispatchEvent(new Event("input", { bubbles: true })); el.focus();
+        if (el.type === "search" && el.form) el.form.requestSubmit(); // searching needs no Enter key
+      } catch { toast("Paste was blocked.\nAllow clipboard access for this site, or press and hold the box and choose Paste."); }
+    });
+    el.insertAdjacentElement("afterend", b);
+  });
+}
+/* Swipe or drag the big poster sideways to change it, instead of pressing the dots. */
+let swipe = null, swiped = false;
+document.addEventListener("pointerdown", e => { const f = e.target.closest?.(".feature"); swipe = f ? { f, x: e.clientX, y: e.clientY } : null; swiped = false; });
+document.addEventListener("pointerup", e => {
+  if (!swipe) return;
+  const { f, x, y } = swipe, dx = e.clientX - x, dy = e.clientY - y; swipe = null;
+  if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+  const n = +f.dataset.count || 1; if (n < 2) return;
+  swiped = true;
+  heroIndex = (heroIndex + (dx < 0 ? 1 : n - 1)) % n;
+  f.outerHTML = featured(buildLibrary());
+  const now = document.querySelector(".feature"); now?.classList.add(dx < 0 ? "slide-l" : "slide-r");
+});
+document.addEventListener("pointercancel", () => { swipe = null; });
+document.addEventListener("click", e => { if (swiped) { e.preventDefault(); e.stopPropagation(); swiped = false; } }, true); // a drag is not a click on Play
 const rerender = () => { const y = scrollY; route(); scrollTo(0, y); };
 const unlockForms = () => document.querySelectorAll("form[data-form] fieldset").forEach(box => box.disabled = busy);
 // Redraws pages that show sync status. Never the player, and never an edit form you may be typing in.
