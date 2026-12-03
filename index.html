@@ -1324,15 +1324,35 @@ function featured(lib) {
   if (!picks.length) return "";
   const at = heroIndex % picks.length, v = picks[at];
   return `<section class="feature" aria-label="Featured release (swipe sideways for the next one)" data-count="${picks.length}" style="--accent:${accentOf(v.source)}"><img src="${esc(v.th)}" alt="" draggable="false">
-    <div class="body"><p class="kicker">New &amp; loud</p><h1>${esc(v.source.name)}</h1><p>${esc(v.t)}</p><a class="button play" href="${esc(watchLink(v.id))}">▶ Play now</a></div>
+    <div class="body"><h1>${esc(v.source.name)}</h1><p>${esc(v.t)}</p><a class="button play" href="${esc(watchLink(v.id))}">▶ Play now</a></div>
     ${picks.length > 1 ? `<div class="dots">${picks.map((_, i) => `<button data-act="slide" data-n="${i}" aria-label="Show featured video ${i + 1}" aria-current="${i === at}"></button>`).join("")}</div>` : ""}</section>`;
 }
 /* A scrolling strip of the artists' names. Hidden from screen readers, because it only decorates. */
-const ticker = () => { const words = (channels().map(a => a.name).join(" ✶ ") || "PPOP HUB") + " ✶ LOUD ✶ COLORFUL ✶ ALIVE ✶ ";
+/* "SB19 Official" is shown as "SB19": a trailing "Official" (or "Official Channel") is dropped from names in the strip. */
+const plainName = n => String(n).replace(/[\s_-]*official(?:[\s_-]*(?:channel|youtube|page))?\s*$/i, "").trim() || String(n);
+const ticker = () => { const names = [...new Set(channels().map(a => plainName(a.name)))]; if (!names.length) return "";
+  const words = names.join(" ✶ ") + " ✶ ";
   return `<div class="ticker" aria-hidden="true"><div class="track"><span>${esc(words)}</span><span>${esc(words)}</span></div></div>`; };
 /* One row of a ranking: a big number, the picture, and the details. */
 const chartRow = (v, rank) => `<li><span class="rank">${rank}</span><a class="thumb" href="${esc(watchLink(v.id))}" tabindex="-1">${v.th ? `<img loading="lazy" src="${esc(v.th)}" alt="">` : ""}</a>
   <div class="info"><a href="${esc(watchLink(v.id))}">${esc(v.t)}</a><div class="muted">${esc(v.source.name)} · <b>${fmtViews(v.vc)} views</b>${v.pub ? " · " + ago(v.pub) : ""}</div></div></li>`;
+/* Featured artists: four at a time, and a new four every 3 minutes. The pick follows the clock, so it needs no storage
+   and every visitor sees the same four. With four artists or fewer, all of them show. */
+const FEATURE_COUNT = 4, FEATURE_EVERY = 3 * 60 * 1000;
+const featureSlot = () => Math.floor(Date.now() / FEATURE_EVERY);
+function featuredArtists(pages) {
+  const list = pages.filter(a => !a.parent);
+  if (!list.length) return "";
+  const start = (featureSlot() * FEATURE_COUNT) % list.length;
+  const four = list.length <= FEATURE_COUNT ? list : Array.from({ length: FEATURE_COUNT }, (_, i) => list[(start + i) % list.length]);
+  return `<h2>Featured artists</h2>${tiles(four)}<p><a class="button" href="#/artists">View all artists →</a></p>`;
+}
+let shownSlot = featureSlot();
+setInterval(() => { // swap the four in place, only while Home is open
+  const box = document.getElementById("featured-artists");
+  if (!box || featureSlot() === shownSlot) return;
+  shownSlot = featureSlot(); box.innerHTML = featuredArtists(channels());
+}, 10000);
 function viewHome() {
   const lib = buildLibrary(), pages = channels(), followed = pageOrder().filter(a => S.follows.includes(a.id)); // member pages can be followed, but are not listed as artists
   const following = followed.length ? `<h2>Following</h2>${tiles(followed)}` : "";
@@ -1340,12 +1360,12 @@ function viewHome() {
     emptyNote(!pages.length ? "No channels yet.\nSave your API key in Settings, then add a channel on the Manage channels page." : isAdmin()
       ? "No videos yet.\nOpen Manage channels and press \"Sync all channels\"."
       : `No videos yet.\nIf this is your site, open Settings, save your YouTube API key, then sync.\nIf you are visiting, the catalog has not been published yet.${S.loadWhy ? "\n\nWhy it did not load: " + S.loadWhy : ""}`);
-  const newest = a => lib.byArtist.get(a.id)?.[0]?.pub || 0;
+  shownSlot = featureSlot();
   const releases = lib.all.filter(v => RELEASE_CATS.includes(v.category)).slice(0, 8);
   const top = lib.all.filter(v => v.vc > 0 && v.category !== "short").sort((a, b) => b.vc - a.vc).slice(0, 5);
   return notice() + ticker() + featured(lib) + following +
     `<h2>Latest releases</h2>${videoList(releases, { artist: true })}<p><a class="button" href="#/videos">All videos →</a></p>` +
-    `<h2>Featured artists</h2>${tiles([...pages].sort((a, b) => newest(b) - newest(a)).slice(0, 10))}<p><a class="button" href="#/artists">View all artists →</a></p>` +
+    `<div id="featured-artists">${featuredArtists(pages)}</div>` +
     (top.length ? `<h2>The hit list</h2><ol class="chart">${top.map((v, i) => chartRow(v, i + 1)).join("")}</ol><p><a class="button play" href="#/charts">See all charts →</a></p>` : "") +
     `<h2>Explore companies</h2>${companyTiles()}`;
 }
@@ -1795,9 +1815,9 @@ const NAV_ACTIVE = { "": "home", videos: "videos", watch: "videos", explore: "ex
 function navHtml(page) {
   const here = Object.hasOwn(NAV_ACTIVE, page || "") ? NAV_ACTIVE[page || ""] : "";
   const item = (key, href, label, extra = "") => `<a class="nav ${extra}" href="${href}" ${here === key ? 'aria-current="page"' : ""}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[key]}"/></svg><span>${label}</span></a>`;
-  return `<a class="logo" href="#/" aria-label="PPOP HUB home"><b>PPOP</b><i>HUB</i><small>Loud. Colorful. Alive.</small></a>
+  return `<a class="logo" href="#/" aria-label="PPOP HUB home"><b>PPOP</b><i>HUB</i></a>
     ${item("home", "#/", "Home")}${item("videos", "#/videos", "Videos")}${item("artists", "#/artists", "Artists")}${item("explore", "#/explore", "Explore")}${item("charts", "#/charts", "Charts")}${item("library", "#/library", "Library")}${item("search", "#/search", "Search", "desk")}<span class="gap"></span>
-    ${isAdmin() ? item("manage", "#/manage", "Manage", "desk") : ""}${item("settings", "#/settings", "Settings", "desk")}<p class="tag">Pinoy pop.<br>Fan-made.<br>Turn it up.</p>`;
+    ${isAdmin() ? item("manage", "#/manage", "Manage", "desk") : ""}${item("settings", "#/settings", "Settings", "desk")}`;
 }
 const decode = s => { try { return decodeURIComponent(s); } catch { return s; } };
 function route() {
