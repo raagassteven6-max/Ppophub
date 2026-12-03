@@ -463,7 +463,7 @@ const channels = () => S.artists.filter(a => !a.parent);
 const artistById = id => S.artists.find(a => a.id === id);
 const membersOf = id => S.artists.filter(a => a.parent === id);
 const sourceOf = a => a.parent ? artistById(a.parent) : a;
-const companyOf = a => sourceOf(a)?.company || "Other artists";
+const companyOf = a => a.company || sourceOf(a)?.company || "Other artists";
 /* A "company channel" (kind "label", like Star Music) posts for several groups. It is not an artist itself:
    the groups and soloists on it are pages found by the names in video titles, and they ARE artists. */
 const isLabel = a => !!a && !a.parent && a.kind === "label";
@@ -630,9 +630,15 @@ const GAP_LIMIT = 1000;   // max playlist videos fetched per run
 const hasUploads = cat => Object.values(cat.videos).some(v => v.up);
 
 async function readUploadsPage(cat, token) {
-  const r = await yt("playlistItems", { part: "contentDetails", playlistId: cat.uploadsId, maxResults: 50, ...(token && { pageToken: token }) });
-  return { ids: (r.items || []).map(i => i.contentDetails.videoId), next: r.nextPageToken || "" };
+  const r = await yt("playlistItems", { part: "snippet,contentDetails", playlistId: cat.uploadsId, maxResults: 50, ...(token && { pageToken: token }) }); // same quota; the titles let a company channel be screened before anything is fetched
+  const items = r.items || [];
+  return { ids: items.map(i => i.contentDetails.videoId), titles: new Map(items.map(i => [i.contentDetails.videoId, i.snippet?.title || ""])), next: r.nextPageToken || "" };
 }
+/* A company channel posts for many groups. Only videos whose title names one of the pages on it are ever fetched or saved.
+   screenOf gives that test (null = keep everything, for an ordinary channel); screenKey changes when the names change. */
+const screenOf = src => { if (!isLabel(src)) return null; const pages = membersOf(src.id); return t => pages.some(m => titleHasName(t, m.titleNames || m.name, m.match)); };
+const screenKey = src => JSON.stringify(membersOf(src.id).map(m => [m.titleNames || m.name, m.match || "start"]).sort());
+const passing = (r, screen) => screen ? r.ids.filter(id => screen(r.titles.get(id) || "")) : r.ids;
 /* Saves a group of uploads (50 at most): fetches the ones not stored yet, then marks all of them as uploads. */
 async function saveUploads(cat, ids) {
   const fresh = ids.filter(id => !cat.videos[id]);
@@ -645,28 +651,32 @@ async function saveUploads(cat, ids) {
 /* First sync and "Load older": walks the uploads list from the newest end and saves whatever is missing.
    It starts at the top every time, because a remembered position goes stale when the channel deletes videos.
    Listing is cheap (1 quota unit per 50 videos), and videos you already have are not fetched again. */
-async function loadMissing(cat) {
-  let token = "", added = 0;
+async function loadMissing(cat, screen = null) {
+  let token = "", added = 0, top = null;
   for (let page = 0; page < MAX_PAGES && !cancelSync; page++) {
     const r = await readUploadsPage(cat, token);
-    const got = await saveUploads(cat, r.ids);
+    if (!page) top = r.ids.slice(0, 5);
+    const got = await saveUploads(cat, passing(r, screen));
     added += got; token = r.next;
     if (got) log(`${count(added, "video")} added so far.`);
     cat.complete = !token;
     if (!token || added >= BATCH_LIMIT) break;
   }
+  if (screen && !cancelSync) cat.scanTop = top || []; // where the next "what's new?" check can stop
   return added;
 }
 /* "What's new?" Done in two steps, so an interrupted run can never leave a hole:
    1. List the new video IDs, newest first, until reaching videos already saved. Nothing is stored yet.
    2. Save them OLDEST first. If this is cut off, everything still missing is at the top of the
       channel's list, so the next sync walks straight into it. */
-async function loadNew(cat) {
-  const found = []; let token = "", reached = false;
+async function loadNew(cat, screen = null) {
+  const found = [], seenTop = new Set(cat.scanTop || []); let token = "", reached = false, top = null;
   for (let page = 0; page < MAX_PAGES && !reached; page++) {
     if (cancelSync) return 0;
     const r = await readUploadsPage(cat, token);
-    for (const id of r.ids) { if (cat.videos[id]?.up) reached = true; else found.push(id); } // the whole page is checked, in case the order is slightly off
+    if (!page) top = r.ids.slice(0, 5);
+    const keep = new Set(passing(r, screen));
+    for (const id of r.ids) { if (cat.videos[id]?.up || (screen && seenTop.has(id))) reached = true; else if (keep.has(id)) found.push(id); } // the whole page is checked, in case the order is slightly off
     token = r.next;
     if (!token) reached = true;
   }
@@ -676,6 +686,7 @@ async function loadNew(cat) {
     if (cancelSync) break;
     added += await saveUploads(cat, group);
   }
+  if (screen && !cancelSync) cat.scanTop = top || cat.scanTop || [];
   return added;
 }
 /* Videos that a playlist lists but that are not stored yet. IDs that could not be used before are remembered in cat.missing. */
@@ -756,16 +767,26 @@ async function syncSource(src, { older = false } = {}) {
     await resolveChannel(src, cat);
     if (older && cat.complete) log("There are no older videos left to load.");
     else {
-      const firstTime = !hasUploads(cat);
-      log(firstTime ? `First sync: loading up to ${BATCH_LIMIT} videos...` : "Checking for new videos...");
-      let added = firstTime ? 0 : await loadNew(cat); // new uploads always come first
+      const screen = screenOf(src), key = screen ? screenKey(src) : "";
+      const namesChanged = !!screen && cat.screenKey !== key;
+      if (screen) {
+        if (!membersOf(src.id).length) log("No group or artist is set up on this company channel yet, so no video can match. Add one on the Manage channels page.");
+        else log("Company channel: only videos whose title names one of your artists are loaded.");
+        if (namesChanged) { // names were added or changed: drop what no longer matches, then read the whole channel again
+          for (const [id, v] of Object.entries(cat.videos)) if (!screen(v.t)) delete cat.videos[id];
+        }
+      }
+      const firstTime = namesChanged || (!hasUploads(cat) && !(screen && cat.scanTop?.length));
+      log(firstTime ? `${namesChanged ? "Reading the whole channel for the current names" : "First sync"}: loading up to ${BATCH_LIMIT} videos...` : "Checking for new videos...");
+      let added = firstTime ? 0 : await loadNew(cat, screen); // new uploads always come first
       if ((firstTime || older) && !cancelSync) {
         if (older) log(`Loading up to ${BATCH_LIMIT} older videos...`);
-        added += await loadMissing(cat);
+        added += await loadMissing(cat, screen);
       }
+      if (screen && !cancelSync) cat.screenKey = key;
       log(added ? `Added ${count(added, "video")} from uploads.` : "No new uploads.");
-      if (!cancelSync) { await readPlaylists(cat); }
-      if (!cancelSync) await fillPlaylistGaps(cat);
+      if (!screen && !cancelSync) { await readPlaylists(cat); }
+      if (!screen && !cancelSync) await fillPlaylistGaps(cat);
     }
     if (cancelSync) { result = "cancelled"; log("Stopped by you. Everything saved so far is kept."); }
     else { cat.syncedAt = Date.now(); log(cat.complete ? "Sync finished." : `Sync finished. Older videos remain: press "Load older" to get them.`); }
@@ -797,7 +818,7 @@ async function refreshSource(src) {
     cat.missing = {}; updated = true;
     log(`Updated ${got.length}. Removed ${gone.length} deleted or unavailable.`);
     cat.playlists = {}; // read every playlist again, so no old playlist details stay stored
-    await readPlaylists(cat);
+    if (!screenOf(src)) await readPlaylists(cat); // a company channel's playlists are mostly other artists', so they are not read
     if (cancelSync) throw new ApiError("Stopped.", "cancelled");
     cat.refreshedAt = started;
     log("Refresh finished.");
@@ -838,7 +859,7 @@ function buildLibrary() {
     const hit = (v, m) => titleHasName(v.t, m.titleNames || m.name, m.match);
     const pages = membersOf(src.id), onLabel = isLabel(src);
     if (onLabel) for (const v of list) v.act = pages.find(m => hit(v, m)); // which group or artist this video is about
-    const shown = onLabel && !src.showAll ? list.filter(v => v.act) : list; // a company channel keeps only the videos that name one of its artists
+    const shown = onLabel ? list.filter(v => v.act) : list; // on a company channel, only videos that name one of its artists count
     byArtist.set(src.id, shown);
     for (const m of pages) byArtist.set(m.id, list.filter(v => hit(v, m)));
     shown.forEach(v => { all.push(v); byId.set(v.id, v); });
@@ -961,7 +982,6 @@ function cleanArtists(list) {
     if (/^#[0-9a-f]{6}$/i.test(str(a.color, 7).trim())) rec.color = str(a.color, 7).trim();
     if (a.kind === "solo" || a.kind === "group" || (!extra.parent && a.kind === "label")) rec.kind = a.kind;
     if (extra.parent && a.match === "any") rec.match = "any";
-    if (!extra.parent && a.kind === "label" && a.showAll === true) rec.showAll = true;
     out.push(rec); seen.add(a.id);
   };
   for (const a of entries) {
@@ -969,7 +989,7 @@ function cleanArtists(list) {
     if (ref) take(a, { company: str(a.company, 80).trim(), channel: ref.channelId || ref.handle });
   }
   for (const a of entries) // member pages come second, because their channel must exist
-    if (usable(a) && a.parent && out.some(p => p.id === a.parent && !p.parent)) take(a, { parent: a.parent, titleNames: str(a.titleNames, 200).trim() });
+    if (usable(a) && a.parent && out.some(p => p.id === a.parent && !p.parent)) take(a, { parent: a.parent, titleNames: str(a.titleNames, 200).trim(), company: str(a.company, 80).trim() });
   // A channel can be linked to a group's page. The group must be another channel that is not itself linked to a group.
   const wanted = new Map(entries.filter(a => a && !a.parent && typeof a.memberOf === "string").map(a => [a.id, a.memberOf]));
   for (const a of out) {
@@ -1505,6 +1525,7 @@ function viewChannel(id, tab, order) {
           <button data-act="follow" data-id="${id}" aria-pressed="${S.follows.includes(id)}">${S.follows.includes(id) ? "★ Following" : "☆ Follow"}</button></div></div>
     </section>
     ${isAdmin() ? `<div class="admin">${!artist.parent ? `${channelControls(artist)}${busy || jobIds.includes(id) ? logBox() : ""}`
+      : isAct(artist) ? `<p class="muted">Videos come from the ${esc(src.name)} channel. Syncing loads only videos whose title ${artist.match === "any" ? "contains" : "starts with"}: ${esc(artist.titleNames || artist.name)} (and the other artists on that channel). <a href="#/manage/edit/${id}">Edit page</a></p>${channelControls(src)}${busy || jobIds.includes(src.id) ? logBox() : ""}`
       : `<p class="muted">These videos come from the ${esc(src.name)} channel: sync it on <a href="${artistLink(src)}">its page</a>. <a href="#/manage/edit/${id}">Edit page</a></p>`}${shapeNote(src.id)}</div>` : ""}
     <div class="channel"><div>
       <div class="tools"><div class="bar tabs">${tabLink("all", "All", mine.length)}${Object.entries(CATEGORIES).map(([k, label]) => { const n = mine.filter(v => v.category === k).length; return n || k === group ? tabLink(k, label, n) : ""; }).join("")}</div>
@@ -1744,11 +1765,12 @@ const input = (name, label, value = "", extra = "") => `<label class="field">${l
 const area = (name, label, value = "", extra = "") => `<label class="field">${label}<textarea name="${name}" rows="3" ${extra}>${esc(value)}</textarea></label>`;
 const kindField = (v, canBeLabel = false) => `<label class="field">Type<select name="kind"><option value="group" ${v !== "solo" && v !== "label" ? "selected" : ""}>Group</option><option value="solo" ${v === "solo" ? "selected" : ""}>Soloist</option>${canBeLabel ? `<option value="label" ${v === "label" ? "selected" : ""}>Company channel (posts for several groups)</option>` : ""}</select></label>`;
 const colorField = v => input("color", "Page color (like #ff2e88, empty = automatic)", v || "", 'placeholder="#ff2e88" maxlength="7"');
-const profileFields = a => (a.parent ? (isAct(a) ? kindField(a.kind) : "") : kindField(a.kind, true)) + colorField(a.color) +
+const detailFields = a => colorField(a.color) +
   Object.entries(FIELD_LABELS).map(([k, label]) => k === "intro" || k === "about" ? area(k, label, a[k]) : input(k, label, a[k])).join("");
+const profileFields = a => (a.parent ? (isAct(a) ? kindField(a.kind) : "") : kindField(a.kind, true)) + detailFields(a);
 const companyField = value => input("company", "Company", value, 'list="companies"') +
   `<datalist id="companies">${[...new Set([...channels().map(a => a.company), ...S.companies.map(c => c.name)].filter(Boolean))].map(c => `<option value="${esc(c)}"></option>`).join("")}</datalist>`;
-const parentField = value => `<label class="field">Which channel are the videos on?<select name="parent">${channels().map(c => `<option value="${c.id}" ${c.id === value ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>`;
+const parentField = (value, plainOnly = false) => `<label class="field">Which channel are the videos on?<select name="parent">${channels().filter(c => !plainOnly || !isLabel(c)).map(c => `<option value="${c.id}" ${c.id === value ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select></label>`;
 const namesField = value => input("titleNames", "Names to look for in their video titles (separate with commas)", value, 'placeholder="WRIVE, PABLO"');
 const matchField = v => `<label class="field">Where in the title is the name?<select name="match"><option value="any" ${v === "any" ? "selected" : ""}>Anywhere in the title (whole word)</option><option value="start" ${v !== "any" ? "selected" : ""}>At the start of the title</option></select></label>`;
 const needKey = () => heading("Manage channels") + emptyNote("This page is only available in the browser that holds your API key.\nOpen Settings and save your key first.");
@@ -1777,12 +1799,20 @@ function viewManage() {
       ${area("channel", `Channel links, @handles, channel IDs or names, separated by commas (up to ${MAX_BATCH} at once)`, S.batchLeft || "", 'required placeholder="https://www.youtube.com/@bgyoofficial, @officialsb19"')}
       <p class="muted">A plain name is tried as a handle ("Baby Monster" becomes @BabyMonster) and the result is shown so you can check it. If a name isn't found, paste the channel's link.\nEach channel costs 1 YouTube quota unit to check.</p>
       ${companyField(S.batchCompany || "")}
-      <label class="field"><span><input type="checkbox" name="islabel"> These are company channels (they post for several groups; add the groups below afterwards)</span></label>
       <details><summary>Only when adding ONE channel: its name and page details (optional)</summary>${input("name", "Name (empty = the channel's name)")}${profileFields({})}</details>
       <p><button>Add channels</button></p></fieldset></form>
-    ${channels().length ? `<form data-form="member"><fieldset ${off()}><legend>Add a group or artist on a company channel (or a member page on a group's channel)</legend>
-      <p class="muted">For a company channel like Star Music: pick it, type the group's name, and every video whose title has that name goes on the group's page.</p>
-      ${parentField("")}${input("name", "Group or artist name", "", "required")}${kindField("group")}${namesField("")}${matchField("any")}<p><button>Add page</button></p></fieldset></form>` : ""}
+    <form data-form="onlabel"><fieldset ${off()}><legend>Add an artist whose videos are on a company channel</legend>
+      <p class="muted">For groups with no channel of their own, like WRIVE on Star Music. Syncing then keeps ONLY the videos whose title carries the names below, so nothing else from the company channel is loaded or stored.</p>
+      ${input("channel", "Company channel link or @handle", "", 'required placeholder="https://www.youtube.com/@starmusicph" autocomplete="off"')}
+      ${input("name", "Group or artist name", "", "required")}
+      ${companyField("")}
+      ${namesField("")}<p class="muted">Empty = the name above. Add spellings with commas, like WRIVE, 워이브.</p>
+      ${matchField("any")}
+      ${kindField("group")}
+      ${detailFields({})}
+      <p><button>Add artist</button></p></fieldset></form>
+    ${channels().some(c => !isLabel(c)) ? `<form data-form="member"><fieldset ${off()}><legend>Add a member page (solo videos on a group's own channel)</legend>
+      ${parentField("", true)}${input("name", "Member's name", "", "required")}${namesField("")}${matchField("start")}<p><button>Add member page</button></p></fieldset></form>` : ""}
     ${companyManager()}
     ${channels().map(c => `<h2><a href="${artistLink(c)}">${esc(c.name)}</a></h2><p class="muted">${esc(c.company || "No company set")}</p>${channelControls(c)}${groupField(c)}
       <div class="bar"><button data-act="remove" data-id="${c.id}" ${off()}>Remove channel</button></div>
@@ -1795,8 +1825,7 @@ function viewEdit(id) {
   return `${heading(`Edit ${a.name}`)}
     <form data-form="edit" data-id="${id}"><fieldset ${off()}>
       ${input("name", "Name", a.name, "required")}
-      ${a.parent ? parentField(a.parent) + namesField(a.titleNames) + matchField(a.match) : input("channel", "Channel link, @handle or channel ID", a.channel, "required") + companyField(a.company)}
-      ${isLabel(a) ? `<label class="field"><span><input type="checkbox" name="showAll" ${a.showAll ? "checked" : ""}> Also show videos that name none of its groups</span></label>` : ""}
+      ${a.parent ? parentField(a.parent) + (isAct(a) ? companyField(a.company) : "") + namesField(a.titleNames) + matchField(a.match) : input("channel", "Channel link, @handle or channel ID", a.channel, "required") + companyField(a.company)}
       ${profileFields(a)}
       <p><button>Save</button> <a href="#/manage">Cancel</a></p></fieldset></form>`;
 }
@@ -1958,12 +1987,38 @@ function refFor(entry) {
 }
 /* Adds up to MAX_BATCH channels one after another. Each is checked with YouTube (1 quota unit) first.
    One bad entry never stops the others, and the report says exactly what happened to each. */
+/* One form for an artist that has no channel of its own: the company channel is looked up (and added, hidden from the
+   artist lists, if it is new), and the artist becomes a page that finds its videos by name. */
+async function addOnLabel(fields) {
+  const entry = fields.channel.trim(), name = fields.name.trim();
+  if (!entry || !name) return toast("Enter the company channel and the artist's name.");
+  const { ref } = refFor(entry);
+  if (!ref) return toast("That isn't a channel link or @handle.\nPaste the company channel's link. Example: https://www.youtube.com/@starmusicph");
+  if (["bannerUrl", "avatarUrl"].some(k => fields[k].trim() && !safeHttps(fields[k]))) return toast("Image links must start with https://\nNothing was added.");
+  if (fields.color.trim() && !/^#[0-9a-f]{6}$/i.test(fields.color.trim())) return toast("The page color must look like #ff2e88.\nNothing was added.");
+  let host = channels().find(a => sameChannel(a.channel, ref.channelId || ref.handle)), found = null;
+  if (!host) {
+    busy = true; cancelSync = false; unlockForms();
+    try { const r = await lookupChannel(ref); if (r.problem) return toast(`${r.problem}\nNothing was added.`); found = r.ch; }
+    finally { busy = false; unlockForms(); }
+  } else if (!isLabel(host) && !confirm(`${host.name} is already added as an artist's own channel.\nMake it a company channel? It stops being listed as an artist, and its next sync keeps only the videos that name your artists.`)) return;
+  keepSnapshot();
+  if (!host) {
+    host = cleanArtists([{ id: newId(found.snippet.title), name: found.snippet.title, channel: ref.channelId || ref.handle, company: fields.company.trim(), kind: "label" }])[0];
+    if (!host) return toast("The channel could not be added.");
+    S.artists.push(host); S.catalog[host.id] = startCatalog(host, found);
+  } else { host.kind = "label"; if (!host.company && fields.company.trim()) host.company = fields.company.trim(); }
+  const { channel, ...page } = fields;
+  const record = cleanArtists([...S.artists, { ...page, id: newId(name), name, parent: host.id, titleNames: page.titleNames.trim() || name }]).find(a => a.name === name && a.parent === host.id);
+  if (!record) return toast("The page could not be added.");
+  S.artists.push(record); saveArtists(); save("catalog"); location.hash = artistLink(record);
+  toast(`${name} was added under ${host.name}.\nPress "Sync new videos" on this page: only videos naming ${name} will be loaded.`);
+}
 async function addChannels(fields) {
   const entries = splitEntries(fields.channel);
   if (!entries.length) return toast("Enter at least one channel link, @handle or name.");
   if (entries.length > MAX_BATCH) return toast(`You entered ${entries.length} channels, but one batch can hold at most ${MAX_BATCH}.\nNothing was added. Split them into smaller batches.`);
-  const one = entries.length === 1, details = one ? { ...fields } : { company: fields.company };
-  if (fields.islabel) details.kind = "label"; // name and page details only make sense for one channel
+  const one = entries.length === 1, details = one ? fields : { company: fields.company }; // name and page details only make sense for one channel
   const added = [], failed = [], seen = new Set();
   let halted = false;
   busy = true; cancelSync = false; unlockForms();
@@ -2004,7 +2059,6 @@ async function saveEdit(id, fields) {
   const old = artistById(id);
   if (!old || !fields.name.trim()) return toast("Please enter a name.");
   const record = { ...fields, id };
-  if (isLabel(old) || fields.kind === "label") record.showAll = fields.showAll === "on";
   if (!old.parent && old.memberOf) record.memberOf = old.memberOf; // the form has no field for it, so keep the link
   if (["bannerUrl", "avatarUrl"].some(k => fields[k].trim() && !safeHttps(fields[k]))) return toast("Image links must start with https://\nNothing was changed.");
   if (fields.color.trim() && !/^#[0-9a-f]{6}$/i.test(fields.color.trim())) return toast("The page color must look like #ff2e88 (a # and six letters or digits).\nNothing was changed.");
@@ -2121,6 +2175,7 @@ document.addEventListener("submit", e => {
   const fields = Object.fromEntries(new FormData(form));
   if (form.dataset.form === "github") saveGithub();
   else if (form.dataset.form === "add") addChannels(fields);
+  else if (form.dataset.form === "onlabel") addOnLabel(fields);
   else if (form.dataset.form === "member") addMember(fields);
   else if (form.dataset.form === "newpl") { const pl = newPlaylist(fields.name); if (pl) location.hash = `#/library/playlists/${pl.id}`; }
   else if (form.dataset.form === "company") setCompanyParent(fields.name, fields.parent);
