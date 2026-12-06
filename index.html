@@ -169,6 +169,12 @@ a.thumb:hover { transform: translate(-2px, -2px) rotate(-.6deg); box-shadow: 7px
 .bar .pastebtn { align-self: center; margin: 0; }
 .search .pastebtn { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); margin: 0; }
 
+.cal { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+.cal-item { display: grid; grid-template-columns: 150px minmax(0, 1fr); gap: 14px; align-items: center; padding: 10px 14px 10px 10px; background: var(--panel); border: 3px solid var(--line); border-left: 10px solid var(--accent, var(--pink)); border-radius: 14px; box-shadow: 4px 4px 0 var(--line); }
+.cal-thumb { display: block; aspect-ratio: 16 / 9; background: #14101f; border-radius: 8px; overflow: hidden; } .cal-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.cal-item h3 { margin: 6px 0 2px; font-size: 18px; line-height: 1.2; } .cal-item p { margin: 4px 0; }
+.sticker.live { background: #ff2e2e; color: #fff; }
+[aria-pressed="true"] { background: var(--yellow); color: #14101f; }
 .dots { position: absolute; z-index: 3; right: 20px; bottom: 20px; display: flex; gap: 8px; align-items: center; margin: 0; }
 .dots button { padding: 0; width: 14px; height: 14px; border-radius: 50%; background: #fff6; border: 2px solid #fff; box-shadow: none; }
 .dots button[aria-current="true"] { background: var(--yellow); width: 32px; border-radius: 8px; }
@@ -275,6 +281,8 @@ button.link:hover:not(:disabled) { transform: none; box-shadow: none; text-decor
   .topbar .mini { order: 1; } .topbar .mobset { order: 2; } .topbar #theme { order: 2; }
   .topbar .search { order: 3; flex-basis: 100%; max-width: none; }
   .chart li { grid-template-columns: 44px 96px minmax(0, 1fr); gap: 10px; }
+  .cal-item { grid-template-columns: 96px minmax(0, 1fr); gap: 10px; } .cal-item h3 { font-size: 16px; }
+  .rail .nav span { font-size: 10px; }
   .chart.board li { grid-template-columns: 44px 40px minmax(0, 1fr); }
   .chart .rank { font-size: 26px; }
 }
@@ -580,14 +588,16 @@ function compactVideo(v) {
     priv: v.status?.privacyStatus || "public", vc: +v.statistics?.viewCount || 0,
     ch: v.snippet?.channelId || "",  // which channel uploaded it
     tall: +v.player?.embedHeight > +v.player?.embedWidth ? 1 : 0, // 1 = portrait: YouTube sizes its embed code to the video's shape
-    at: addStamp || Date.now()       // when it was first added here
+    at: addStamp || Date.now(),      // when it was first added here
+    // A premiere or live stream that has not finished: lb says which, st is when it starts. Both disappear once it is a normal video.
+    ...((v.snippet?.liveBroadcastContent === "upcoming" || v.snippet?.liveBroadcastContent === "live") && { lb: v.snippet.liveBroadcastContent, st: Date.parse(v.liveStreamingDetails?.scheduledStartTime) || 0 })
   };
 }
 async function fetchVideos(ids) {
   const out = [];
   for (let i = 0; i < ids.length; i += 50) {
     if (cancelSync) throw new ApiError("Stopped.", "cancelled"); // Stop works between groups too
-    const r = await yt("videos", { part: "snippet,contentDetails,status,statistics,player", maxHeight: 720, id: ids.slice(i, i + 50).join(","), maxResults: 50 });
+    const r = await yt("videos", { part: "snippet,contentDetails,status,statistics,player,liveStreamingDetails", maxHeight: 720, id: ids.slice(i, i + 50).join(","), maxResults: 50 });
     out.push(...(r.items || []).map(compactVideo));
   }
   return out;
@@ -626,6 +636,16 @@ async function resolveChannel(src, cat) {
 const BATCH_LIMIT = 1000; // videos per first sync and per "Load older" press (about 40 quota units)
 const MAX_PAGES = 200;    // safety stop while looking for new uploads (200 pages = 10,000 videos)
 const GAP_LIMIT = 1000;   // max playlist videos fetched per run
+/* Scheduled premieres change: they get a new time, go live, or are removed. Checked on every sync (about 1 quota unit per 50 videos). */
+async function refreshWaiting(cat) {
+  const ids = Object.values(cat.videos).filter(v => v.lb).map(v => v.id);
+  if (ids.length && !cancelSync) {
+    const got = new Map((await fetchVideos(ids)).map(v => [v.id, v]));
+    for (const id of ids) { const v = got.get(id), old = cat.videos[id]; if (v && v.ch === cat.channelId) cat.videos[id] = { ...v, at: old.at, up: old.up }; else delete cat.videos[id]; }
+  }
+  const n = Object.values(cat.videos).filter(v => v.lb).length;
+  log(n ? `Scheduled premieres or live streams being tracked: ${n}.` : "No scheduled premieres or live streams found on this channel right now.");
+}
 /* A video carries up = 1 once it was saved from the uploads list (not just found in a playlist). */
 const hasUploads = cat => Object.values(cat.videos).some(v => v.up);
 
@@ -784,6 +804,7 @@ async function syncSource(src, { older = false } = {}) {
         added += await loadMissing(cat, screen);
       }
       if (screen && !cancelSync) cat.screenKey = key;
+      if (!cancelSync) await refreshWaiting(cat);
       log(added ? `Added ${count(added, "video")} from uploads.` : "No new uploads.");
       if (!screen && !cancelSync) { await readPlaylists(cat); }
       if (!screen && !cancelSync) await fillPlaylistGaps(cat);
@@ -851,7 +872,8 @@ function titleHasName(title, names, mode) {
 }
 function buildLibrary() {
   if (libCache) return libCache;
-  const all = [], byArtist = new Map(), byId = new Map();
+  const all = [], soon = [], byArtist = new Map(), byId = new Map();
+  const waiting = v => v.lb === "upcoming" || v.lb === "live"; // scheduled: no views yet, so it stays out of lists and charts
   for (const src of channels()) {
     const list = Object.values(S.catalog[src.id]?.videos || {}).filter(v => v.priv !== "private")
       .map(v => ({ ...v, source: src, category: S.overrides[v.id]?.cat || classify(v) }))
@@ -860,12 +882,13 @@ function buildLibrary() {
     const pages = membersOf(src.id), onLabel = isLabel(src);
     if (onLabel) for (const v of list) v.act = pages.find(m => hit(v, m)); // which group or artist this video is about
     const shown = onLabel ? list.filter(v => v.act) : list; // on a company channel, only videos that name one of its artists count
-    byArtist.set(src.id, shown);
-    for (const m of pages) byArtist.set(m.id, list.filter(v => hit(v, m)));
-    shown.forEach(v => { all.push(v); byId.set(v.id, v); });
+    byArtist.set(src.id, shown.filter(v => !waiting(v)));
+    for (const m of pages) byArtist.set(m.id, list.filter(v => hit(v, m) && !waiting(v)));
+    shown.forEach(v => { byId.set(v.id, v); (waiting(v) ? soon : all).push(v); });
   }
   all.sort((a, b) => b.pub - a.pub);
-  return libCache = { all, byArtist, byId, collections: new Map() };
+  soon.sort((a, b) => (a.st || a.pub) - (b.st || b.pub));
+  return libCache = { all, soon, byArtist, byId, collections: new Map() };
 }
 
 /* The discography ("More from"): the site's own grouping. Videos are collected by the song, release or tour named in their
@@ -1040,7 +1063,7 @@ function cleanSnapshot(snap) {
       if (!channelId || v.ch !== channelId) continue; // a video from another channel does not belong to this artist
       videos[id] = { id, t: str(v.t, 300), d: str(v.d, 400), th: safeImg(v.th), pub: time(v.pub), dur: time(v.dur), emb: v.emb !== false,
         priv: ["public", "unlisted", "private"].includes(v.priv) ? v.priv : "public", vc: time(v.vc), ch: channelId, at: time(v.at), ...(v.up && { up: 1 }),
-        ...((v.tall === 0 || v.tall === 1) && { tall: v.tall }) };
+        ...((v.tall === 0 || v.tall === 1) && { tall: v.tall }), ...((v.lb === "upcoming" || v.lb === "live") && { lb: v.lb, st: time(v.st) }) };
     }
     for (const [id, pl] of Object.entries(c.playlists || {})) {
       if (badKey(id) || !pl || typeof pl.title !== "string" || !Array.isArray(pl.items)) continue;
@@ -1388,6 +1411,70 @@ setInterval(() => { // swap the four in place, only while Home is open
   if (!box || featureSlot() === shownSlot) return;
   shownSlot = featureSlot(); box.innerHTML = featuredArtists(acts());
 }, 10000);
+/* ---------- Calendar: scheduled premieres (coming up) and releases (already out) ---------- */
+const PHT = "Asia/Manila";
+const calMine = () => store.get("tz", "pht") === "mine";
+const calZone = () => calMine() ? undefined : PHT;
+const calZoneName = () => calMine() ? (Intl.DateTimeFormat().resolvedOptions().timeZone || "your time zone") : "Philippine time";
+const fmtIn = (ms, o) => new Intl.DateTimeFormat("en-US", { timeZone: calZone(), ...o }).format(ms);
+const dayKey = ms => new Intl.DateTimeFormat("en-CA", { timeZone: calZone(), year: "numeric", month: "2-digit", day: "2-digit" }).format(ms);
+const dayName = ms => fmtIn(ms, { weekday: "long", month: "long", day: "numeric" });
+const timeName = ms => fmtIn(ms, { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+function countdownText(st) {
+  const d = st - Date.now();
+  if (d <= 0) return "starting now";
+  const m = Math.floor(d / 6e4), days = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60);
+  return days ? `in ${days}d ${h}h` : h ? `in ${h}h ${m % 60}m` : `in ${Math.max(1, m)}m`;
+}
+const STALE_AFTER = 24 * 36e5; // a scheduled video whose time passed this long ago, and was never updated, is no longer shown as coming up
+const comingUp = lib => lib.soon.filter(v => v.st && v.st > Date.now() - STALE_AFTER);
+const soonRow = v => { const who = whoOf(v), live = v.lb === "live" || v.st <= Date.now();
+  return `<li class="cal-item" style="--accent:${accentOf(who)}">
+    <a class="cal-thumb" href="${watchLink(v.id)}" aria-label="Open ${esc(v.t)}">${v.th ? `<img src="${esc(v.th)}" alt="" loading="lazy" onerror="this.remove()">` : ""}</a>
+    <div><span class="sticker">${esc(who.name)}</span>${live ? ` <span class="sticker live">ON AIR</span>` : ""}
+      <h3><a href="${watchLink(v.id)}">${esc(v.t)}</a></h3>
+      <p class="muted"><b>${esc(timeName(v.st))}</b> · <span data-cd="${v.st}">${countdownText(v.st)}</span></p>
+      <p><button type="button" data-ics="${esc(v.id)}">Add to my calendar</button></p></div></li>`; };
+function viewCalendar(tab, artist, days) {
+  const lib = buildLibrary(), pick = artist && artistById(artist) ? artist : "all", t = tab === "released" ? "released" : "upcoming";
+  const mine = v => pick === "all" || whoOf(v).id === pick || v.source.id === pick, span = Math.min(Math.max(+days || 14, 14), 365);
+  const link = (tb, a = pick, d = "") => `#/calendar/${tb}/${a}${d ? "/" + d : ""}`;
+  const tools = `<div class="tools"><div class="bar tabs">
+      <a class="button ${t === "upcoming" ? "play" : ""}" href="${link("upcoming")}">Coming up</a><a class="button ${t === "released" ? "play" : ""}" href="${link("released")}">Released</a></div>
+    <div class="bar"><select data-cal-artist="${t}" aria-label="Artist"><option value="all">All artists</option>${acts().map(a => `<option value="${a.id}" ${a.id === pick ? "selected" : ""}>${esc(a.name)}</option>`).join("")}</select>
+      <span class="muted">Times in</span><button type="button" data-tz="pht" ${calMine() ? "" : 'aria-pressed="true"'}>Philippine time</button><button type="button" data-tz="mine" ${calMine() ? 'aria-pressed="true"' : ""}>My time zone${calMine() ? ` (${esc(calZoneName())})` : ""}</button></div></div>`;
+  const group = (items, at, render) => { const by = new Map(); for (const v of items) { const k = dayKey(at(v)); (by.get(k) || by.set(k, []).get(k)).push(v); }
+    return [...by.values()].map(g => `<h2>${esc(dayName(at(g[0])))}</h2>${render(g)}`).join(""); };
+  let body;
+  if (t === "upcoming") {
+    const list = comingUp(lib).filter(mine);
+    body = list.length ? group(list, v => v.st, g => `<ul class="cal">${g.map(soonRow).join("")}</ul>`)
+      : emptyNote("Nothing is scheduled right now.\nPremieres and live streams that artists schedule on YouTube show up here after the next catalog update.");
+  } else {
+    const since = Date.now() - span * 864e5, list = lib.all.filter(v => mine(v) && v.pub >= since && v.category !== "short");
+    body = (list.length ? group(list, v => v.pub, g => videoList(g, { artist: true })) : emptyNote(`No releases in the last ${span} days.`)) +
+      `<p><a class="button" href="${link("released", pick, span + 14)}">Show 14 earlier days →</a></p>`;
+  }
+  return heading("Calendar") + notice() + `<p class="muted">Premieres and live streams the artists have scheduled on YouTube, and what has just been released. Times are shown in ${esc(calZoneName())}. Only what YouTube lists publicly appears here.</p>` + tools + body;
+}
+/* Coming-up strip for Home and artist pages. */
+function soonStrip(lib, filter, title = "Dropping soon") {
+  const list = comingUp(lib).filter(filter).slice(0, 3);
+  return list.length ? `<h2>${esc(title)}</h2><ul class="cal">${list.map(soonRow).join("")}</ul><p><a class="button" href="#/calendar">Open the calendar →</a></p>` : "";
+}
+function downloadIcs(v) {
+  const z = ms => new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, ""), esc2 = x => String(x).replace(/[\;,]/g, m => "\\" + m).replace(/\r?\n/g, " ");
+  const text = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//PPOP HUB//EN", "BEGIN:VEVENT", `UID:${v.id}@ppophub`, `DTSTAMP:${z(Date.now())}`, `DTSTART:${z(v.st)}`, `DTEND:${z(v.st + 36e5)}`,
+    `SUMMARY:${esc2(`${whoOf(v).name}: ${v.t}`)}`, `URL:https://www.youtube.com/watch?v=${v.id}`, "END:VEVENT", "END:VCALENDAR"].join("\r\n");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([text], { type: "text/calendar" })); a.download = "ppop-premiere.ics"; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+document.addEventListener("click", e => {
+  const tz = e.target.closest("[data-tz]"), ics = e.target.closest("[data-ics]");
+  if (tz) { store.set("tz", tz.dataset.tz); rerender(); }
+  else if (ics) { const v = buildLibrary().byId.get(ics.dataset.ics); if (v?.st) downloadIcs(v); }
+});
+document.addEventListener("change", e => { const el = e.target; if (el.dataset?.calArtist) location.hash = `#/calendar/${el.dataset.calArtist}/${el.value}`; });
+setInterval(() => document.querySelectorAll("[data-cd]").forEach(el => { el.textContent = countdownText(+el.dataset.cd); }), 30000);
 function viewHome() {
   const lib = buildLibrary(), pages = acts(), followed = pageOrder().filter(a => S.follows.includes(a.id)); // member pages can be followed, but are not listed as artists
   const following = followed.length ? `<h2>Following</h2>${tiles(followed)}` : "";
@@ -1398,7 +1485,7 @@ function viewHome() {
   shownSlot = featureSlot();
   const releases = lib.all.filter(v => RELEASE_CATS.includes(v.category)).slice(0, 8);
   const top = lib.all.filter(v => v.vc > 0 && v.category !== "short").sort((a, b) => b.vc - a.vc).slice(0, 5);
-  return notice() + ticker() + featured(lib) + following +
+  return notice() + ticker() + featured(lib) + soonStrip(lib, () => true) + following +
     `<h2>Latest releases</h2>${videoList(releases, { artist: true })}<p><a class="button" href="#/videos">All videos →</a></p>` +
     `<div id="featured-artists">${featuredArtists(pages)}</div>` +
     (top.length ? `<h2>The hit list</h2><ol class="chart">${top.map((v, i) => chartRow(v, i + 1)).join("")}</ol><p><a class="button play" href="#/charts">See all charts →</a></p>` : "") +
@@ -1528,6 +1615,7 @@ function viewChannel(id, tab, order) {
       : isAct(artist) ? `<p class="muted">Videos come from the ${esc(src.name)} channel. Syncing loads only videos whose title ${artist.match === "any" ? "contains" : "starts with"}: ${esc(artist.titleNames || artist.name)} (and the other artists on that channel). <a href="#/manage/edit/${id}">Edit page</a></p>${channelControls(src)}${busy || jobIds.includes(src.id) ? logBox() : ""}`
       : `<p class="muted">These videos come from the ${esc(src.name)} channel: sync it on <a href="${artistLink(src)}">its page</a>. <a href="#/manage/edit/${id}">Edit page</a></p>`}${shapeNote(src.id)}</div>` : ""}
     <div class="channel"><div>
+      ${soonStrip(buildLibrary(), v => whoOf(v).id === id || (!isLabel(artist) && !artist.parent && v.source.id === id), "Coming up")}
       <div class="tools"><div class="bar tabs">${tabLink("all", "All", mine.length)}${Object.entries(CATEGORIES).map(([k, label]) => { const n = mine.filter(v => v.category === k).length; return n || k === group ? tabLink(k, label, n) : ""; }).join("")}</div>
         <select data-sort="${id}/${group}" aria-label="Sort order">${Object.entries(SORTS).map(([k, [label]]) => `<option value="${k}" ${k === sort ? "selected" : ""}>${label}</option>`).join("")}</select></div>
       ${list.length ? videoList(list.slice(0, shown), { edit: isAdmin(), by: artist.name, from }) : emptyNote(nothing)}
@@ -1856,22 +1944,22 @@ const notFound = () => heading("Page not found") + `<p><a href="#/">Back home</a
 let lastPath = "", lastPlace = "";
 /* The side menu (bottom bar on a phone). Icons are small line drawings. */
 const ICONS = { home: "M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10", videos: "M3 5h18v14H3zM10 9l5 3-5 3z", explore: "M12 3a9 9 0 100 18 9 9 0 000-18zM15.5 8.5l-2 5-5 2 2-5z",
-  charts: "M5 20V10M12 20V4M19 20v-7", library: "M5 4h14v16H5zM9 4v16M13 9h3M13 13h3", search: "M11 4a7 7 0 100 14 7 7 0 000-14zM21 21l-5-5",
+  charts: "M5 20V10M12 20V4M19 20v-7", calendar: "M4 6h16v14H4zM4 10h16M8 3v4M16 3v4", library: "M5 4h14v16H5zM9 4v16M13 9h3M13 13h3", search: "M11 4a7 7 0 100 14 7 7 0 000-14zM21 21l-5-5",
   artists: "M9 11a3 3 0 100-6 3 3 0 000 6zM3 20c0-3.5 2.7-6 6-6s6 2.5 6 6M16 11a2.5 2.5 0 100-5M17 14c2.5.3 4 2.3 4 5", manage: "M4 6h16M4 12h16M4 18h10", settings: "M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M8 15v4" };
-const NAV_ACTIVE = { "": "home", videos: "videos", watch: "videos", explore: "explore", companies: "explore", charts: "charts", library: "library", search: "search",
+const NAV_ACTIVE = { "": "home", videos: "videos", watch: "videos", explore: "explore", companies: "explore", charts: "charts", calendar: "calendar", library: "library", search: "search",
   playlist: "artists", artists: "artists", artist: "artists", collection: "artists", collections: "artists", manage: "manage", settings: "settings" };
 function navHtml(page) {
   const here = Object.hasOwn(NAV_ACTIVE, page || "") ? NAV_ACTIVE[page || ""] : "";
   const item = (key, href, label, extra = "") => `<a class="nav ${extra}" href="${href}" ${here === key ? 'aria-current="page"' : ""}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[key]}"/></svg><span>${label}</span></a>`;
   return `<a class="logo" href="#/" aria-label="PPOP HUB home"><b>PPOP</b><i>HUB</i></a>
-    ${item("home", "#/", "Home")}${item("videos", "#/videos", "Videos")}${item("artists", "#/artists", "Artists")}${item("explore", "#/explore", "Explore")}${item("charts", "#/charts", "Charts")}${item("library", "#/library", "Library")}${item("search", "#/search", "Search", "desk")}<span class="gap"></span>
+    ${item("home", "#/", "Home")}${item("videos", "#/videos", "Videos")}${item("calendar", "#/calendar", "Calendar")}${item("artists", "#/artists", "Artists")}${item("explore", "#/explore", "Explore")}${item("charts", "#/charts", "Charts")}${item("library", "#/library", "Library")}${item("search", "#/search", "Search", "desk")}<span class="gap"></span>
     ${isAdmin() ? item("manage", "#/manage", "Manage", "desk") : ""}${item("settings", "#/settings", "Settings", "desk")}`;
 }
 const decode = s => { try { return decodeURIComponent(s); } catch { return s; } };
 function route() {
   destroyPlayer();
   const path = location.hash || "#/", [page, a, b, c, d] = path.slice(2).split("/").map(decode);
-  const place = page === "artist" ? `artist/${a}` : page === "search" ? `search/${parseSearch(path.slice(2)).q}` : page === "videos" || page === "charts" ? page : path; // switching tabs keeps your place
+  const place = page === "artist" ? `artist/${a}` : page === "search" ? `search/${parseSearch(path.slice(2)).q}` : page === "videos" || page === "charts" || page === "calendar" ? page : path; // switching tabs keeps your place
   if (path !== lastPath) shown = FIRST_PAGE;
   if (place !== lastPlace) scrollTo(0, 0);
   lastPath = path; lastPlace = place;
@@ -1880,7 +1968,7 @@ function route() {
   if (loading) { $("#app").innerHTML = "<p>Loading the catalog...</p>"; return; }
   const screens = {
     "": viewHome, library: () => viewLibrary(a, b), search: () => viewSearch(parseSearch(path.slice(2))), playlist: () => viewPlaylist(a, b), companies: viewCompanies, artists: () => viewArtists(a), artist: () => viewChannel(a, b, c), collection: () => viewCollection(a, b), collections: () => viewCollections(a),
-    videos: () => viewVideos(a, b), explore: viewExplore, charts: () => viewCharts(a),
+    videos: () => viewVideos(a, b), calendar: () => viewCalendar(a, b, c), explore: viewExplore, charts: () => viewCharts(a),
     watch: () => viewWatch(a, b, c, d), manage: () => a === "edit" ? viewEdit(b) : viewManage(), settings: viewSettings
   };
   try {
