@@ -580,6 +580,24 @@ const log = line => {
   S.syncLog.push(`${new Date().toLocaleTimeString()}  ${line}`);
   const el = $("#synclog"); if (el) { el.textContent = S.syncLog.join("\n"); el.scrollTop = el.scrollHeight; }
 };
+/* Growth memory. Each video keeps its current view count (vc, read at vt) plus up to 4 older readings, h = [[time, views], ...],
+   taken at least 6 days apart and never older than 28 days (YouTube allows keeping its numbers for 30 days at most).
+   The chart can then say how many views a video gained over the last week. */
+const HISTORY_GAP = 6 * 864e5, HISTORY_KEEP = 28 * 864e5, HISTORY_MAX = 4;
+function mergeVideo(old, fresh) {
+  const merged = { ...fresh, at: old.at, up: old.up }, h = (old.h || []).slice(), last = h.at(-1);
+  if (old.vt && (!last || old.vt - last[0] >= HISTORY_GAP)) h.push([old.vt, old.vc]);   // the reading being replaced becomes history
+  const kept = h.filter(([t]) => fresh.vt - t <= HISTORY_KEEP).slice(-HISTORY_MAX);
+  if (kept.length) merged.h = kept; else delete merged.h;
+  return merged;
+}
+/* Views per day over roughly the last week: current reading against the newest older reading that is at least 5.5 days old. */
+function weeklyGain(v) {
+  const base = [...(v.h || [])].reverse().find(([t]) => v.vt - t >= 5.5 * 864e5);
+  if (!base || !v.vt) return null;
+  const days = (v.vt - base[0]) / 864e5;
+  return { days, gain: Math.max(0, v.vc - base[1]), perDay: Math.max(0, v.vc - base[1]) / days };
+}
 function compactVideo(v) {
   return {
     id: v.id, t: v.snippet?.title || "", d: (v.snippet?.description || "").slice(0, 400),
@@ -589,6 +607,7 @@ function compactVideo(v) {
     ch: v.snippet?.channelId || "",  // which channel uploaded it
     tall: +v.player?.embedHeight > +v.player?.embedWidth ? 1 : 0, // 1 = portrait: YouTube sizes its embed code to the video's shape
     at: addStamp || Date.now(),      // when it was first added here
+    vt: Date.now(),                  // when this view count was read
     // A premiere or live stream that has not finished: lb says which, st is when it starts. Both disappear once it is a normal video.
     ...((v.snippet?.liveBroadcastContent === "upcoming" || v.snippet?.liveBroadcastContent === "live") && { lb: v.snippet.liveBroadcastContent, st: Date.parse(v.liveStreamingDetails?.scheduledStartTime) || 0 })
   };
@@ -641,7 +660,7 @@ async function refreshWaiting(cat) {
   const ids = Object.values(cat.videos).filter(v => v.lb).map(v => v.id);
   if (ids.length && !cancelSync) {
     const got = new Map((await fetchVideos(ids)).map(v => [v.id, v]));
-    for (const id of ids) { const v = got.get(id), old = cat.videos[id]; if (v && v.ch === cat.channelId) cat.videos[id] = { ...v, at: old.at, up: old.up }; else delete cat.videos[id]; }
+    for (const id of ids) { const v = got.get(id), old = cat.videos[id]; if (v && v.ch === cat.channelId) cat.videos[id] = mergeVideo(old, v); else delete cat.videos[id]; }
   }
   const n = Object.values(cat.videos).filter(v => v.lb).length;
   log(n ? `Scheduled premieres or live streams being tracked: ${n}.` : "No scheduled premieres or live streams found on this channel right now.");
@@ -825,6 +844,22 @@ async function syncSource(src, { older = false } = {}) {
 }
 /* Re-reads everything stored for one artist: updates details and view counts and removes deleted videos
    (YouTube requires this at least every 30 days). */
+/* Updates view counts and details of every saved video (about 1 quota unit per 50 videos), without re-reading playlists.
+   The daily autopilot uses this; the full Refresh below also re-reads playlists. */
+async function refreshStats(src) {
+  cancelSync = false;
+  const cat = S.catalog[src.id]; let result = "ok";
+  if (!cat || !Object.keys(cat.videos).length) return result;
+  try {
+    await resolveChannel(src, cat);
+    const ids = Object.keys(cat.videos), got = (await fetchVideos(ids)).filter(v => v.ch === cat.channelId), seen = new Set(got.map(v => v.id));
+    for (const v of got) cat.videos[v.id] = mergeVideo(cat.videos[v.id], v);
+    ids.filter(id => !seen.has(id)).forEach(id => delete cat.videos[id]);
+    log(`Updated ${got.length} video(s), removed ${ids.length - got.length} deleted or unavailable.`);
+  } catch (e) { result = e.code || "error"; log(`Stopped: ${e.message}`); }
+  finally { invalidate(); save("catalog"); }
+  return result;
+}
 async function refreshSource(src) {
   cancelSync = false;
   const cat = S.catalog[src.id], startQuota = quotaUsed, started = Date.now();
@@ -834,7 +869,7 @@ async function refreshSource(src) {
     await resolveChannel(src, cat);
     const ids = Object.keys(cat.videos); log(`Refreshing ${count(ids.length, "video")}...`);
     const got = (await fetchVideos(ids)).filter(v => v.ch === cat.channelId), seen = new Set(got.map(v => v.id));
-    for (const v of got) { const old = cat.videos[v.id]; cat.videos[v.id] = { ...v, at: old.at, up: old.up }; }
+    for (const v of got) cat.videos[v.id] = mergeVideo(cat.videos[v.id], v);
     const gone = ids.filter(id => !seen.has(id)); gone.forEach(id => delete cat.videos[id]);
     cat.missing = {}; updated = true;
     log(`Updated ${got.length}. Removed ${gone.length} deleted or unavailable.`);
@@ -1063,7 +1098,8 @@ function cleanSnapshot(snap) {
       if (!channelId || v.ch !== channelId) continue; // a video from another channel does not belong to this artist
       videos[id] = { id, t: str(v.t, 300), d: str(v.d, 400), th: safeImg(v.th), pub: time(v.pub), dur: time(v.dur), emb: v.emb !== false,
         priv: ["public", "unlisted", "private"].includes(v.priv) ? v.priv : "public", vc: time(v.vc), ch: channelId, at: time(v.at), ...(v.up && { up: 1 }),
-        ...((v.tall === 0 || v.tall === 1) && { tall: v.tall }), ...((v.lb === "upcoming" || v.lb === "live") && { lb: v.lb, st: time(v.st) }) };
+        ...((v.tall === 0 || v.tall === 1) && { tall: v.tall }), ...((v.lb === "upcoming" || v.lb === "live") && { lb: v.lb, st: time(v.st) }),
+        ...(time(v.vt) && { vt: time(v.vt) }), ...(Array.isArray(v.h) && v.h.length && { h: v.h.slice(0, HISTORY_MAX).filter(x => Array.isArray(x) && time(x[0]) && Number.isFinite(+x[1]) && +x[1] >= 0).map(x => [time(x[0]), +x[1]]) }) };
     }
     for (const [id, pl] of Object.entries(c.playlists || {})) {
       if (badKey(id) || !pl || typeof pl.title !== "string" || !Array.isArray(pl.items)) continue;
@@ -1074,7 +1110,8 @@ function cleanSnapshot(snap) {
       ? { title: str(c.info.title, 120), avatar: safeImg(c.info.avatar), banner: safeImg(c.info.banner), description: str(c.info.description, 1000) } : null;
     if (!Object.keys(videos).length && !info) continue;
     catalog[src.id] = { handle: src.channel, channelId, channelTitle: str(c.channelTitle, 120), uploadsId: str(c.uploadsId, 40), info,
-      videos, playlists, missing, complete: !!c.complete, syncedAt: time(c.syncedAt), refreshedAt: time(c.refreshedAt) };
+      videos, playlists, missing, complete: !!c.complete, syncedAt: time(c.syncedAt), refreshedAt: time(c.refreshedAt),
+      ...(Array.isArray(c.scanTop) && { scanTop: c.scanTop.filter(x => VID_RE.test(x)).slice(0, 5) }), ...(typeof c.screenKey === "string" && { screenKey: c.screenKey.slice(0, 2000) }) };
   }
   if (!artists && !Object.keys(catalog).length) return null; // nothing usable: never let such a file replace a real catalog
   const overrides = {};
@@ -1877,10 +1914,16 @@ const companyManager = () => `<h2>Companies and labels</h2>
     <p><button>Save company</button></p></fieldset></form>
   ${companyNames().filter(c => c !== "Other artists").map(c => `<div class="bar"><b>${esc(c)}</b><label>Part of <select data-cparent="${esc(c)}" aria-label="${esc(c)} is part of" ${off()}>${companyOptions(parentCompany(c), c)}</select></label>
     ${S.companies.some(x => x.name === c) ? `<button data-act="rmcompany" data-id="${esc(c)}" ${off()}>Forget link</button>` : ""}</div>`).join("")}`;
+/* Phase 1 check: how many videos already carry a reading old enough to measure weekly growth. */
+function growthNote() {
+  const vids = channels().flatMap(c => Object.values(S.catalog[c.id]?.videos || {})), withHistory = vids.filter(v => v.h?.length).length, ready = vids.filter(weeklyGain).length;
+  return vids.length ? `<p class="muted">Growth tracking: ${withHistory} of ${vids.length} videos remember an earlier view count; ${ready} are old enough to show a weekly gain. Each refresh adds to this.</p>` : "";
+}
 function viewManage() {
   if (!isAdmin()) return needKey();
   return `${heading("Manage channels")}${notice()}
     <p class="muted">Your channel list is saved only in this browser. After changes, export a backup from <a href="#/settings">Settings</a>.</p>
+    ${growthNote()}
     <div class="bar"><button data-act="syncall" ${off()}>Sync all channels</button><button data-act="refreshall" ${off()}>Refresh all</button></div>${logBox()}
     ${S.batchReport ? emptyNote(S.batchReport) : ""}${publishNote()}
     <form data-form="add"><fieldset ${off()}><legend>Add channels</legend>
