@@ -1521,7 +1521,8 @@ document.addEventListener("change", e => { const el = e.target; if (el.dataset?.
 setInterval(() => document.querySelectorAll("[data-cd]").forEach(el => { el.textContent = countdownText(+el.dataset.cd); }), 30000);
 function viewHome() {
   const lib = buildLibrary(), pages = acts(), followed = pageOrder().filter(a => S.follows.includes(a.id)); // member pages can be followed, but are not listed as artists
-  const following = followed.length ? `<h2>Following</h2>${tiles(followed)}` : "";
+  const seen = followSeen(), fresh = followed.length && seen ? feedList(lib).filter(v => v.pub > seen).length : 0;
+  const following = followed.length ? `<h2>Following</h2>${tiles(followed)}<p><a class="button" href="#/following">Open your feed${fresh ? ` (${fresh} new)` : ""} →</a></p>` : "";
   if (!lib.all.length) return heading("PPOP HUB") + notice() + following + (pages.length ? `<h2>Artists</h2>${tiles(pages)}` : "") +
     emptyNote(!pages.length ? "No channels yet.\nSave your API key in Settings, then add a channel on the Manage channels page." : isAdmin()
       ? "No videos yet.\nOpen Manage channels and press \"Sync all channels\"."
@@ -1848,7 +1849,7 @@ function viewPlaylist(artistId, plid) {
 /* Saved only in this browser, and only as video IDs and times. Titles and pictures are read from the catalog, so
    a video that leaves the catalog simply stops showing. */
 const LIB_LIMITS = { history: 200, favorites: 2000, later: 2000, playlists: 50, items: 500 };
-const LIB_TABS = { history: "Watch history", favorites: "Favorites", later: "Watch later", playlists: "Playlists" };
+const LIB_TABS = { history: "Watch history", favorites: "Favorites", later: "Watch later", playlists: "Playlists", backup: "Backup" };
 const LIB_EMPTY = {
   history: "Nothing watched yet.\nVideos you open appear here, newest first (the last 200 are kept).",
   favorites: "No favorites yet.\nOpen a video and press \"Favorite\" to keep it here.",
@@ -1902,10 +1903,16 @@ const playlistPicker = id => `<select data-addpl="${id}" aria-label="Add to play
 function viewLibrary(tab, plid) {
   const t = Object.hasOwn(LIB_TABS, tab) ? tab : "history";
   const tabs = `<div class="tools"><div class="bar tabs">${Object.entries(LIB_TABS).map(([k, label]) => {
-    const n = k === "playlists" ? S.library.playlists.length : buildLibraryCount(k);
-    return `<a href="#/library/${k}">${k === t ? `<b>${label} (${n})</b>` : `${label} (${n})`}</a>`; }).join("")}</div>
+    const n = k === "backup" ? null : k === "playlists" ? S.library.playlists.length : buildLibraryCount(k), text = n === null ? label : `${label} (${n})`;
+    return `<a href="#/library/${k}">${k === t ? `<b>${text}</b>` : text}</a>`; }).join("")}</div>
     ${t === "history" && S.library.history.length ? `<button data-act="clearhistory">Clear history</button>` : ""}</div>`;
   const note = `<p class="muted">Saved only in this browser, so it isn't shared and isn't in the published catalog.</p>`;
+  if (t === "backup") return `${heading("My Library")}${tabs}${note}
+    <h2>Save a backup</h2><p class="muted">Your follows, watch history, favorites, watch later and playlists live only in this browser. A backup lets you move them to another phone or browser, or keep a copy.</p>
+    <div class="bar"><button data-act="libdownload">Download backup file</button><button data-act="libcopy">Copy backup text</button></div>
+    <h2>Restore a backup</h2><p class="muted">Restoring only adds to what you already have. Nothing is removed or replaced.</p>
+    <div class="bar"><button data-act="libfile">Choose a backup file</button></div><input type="file" id="libfile" accept=".json,application/json" hidden>
+    <form data-form="libpaste">${area("text", "Or paste the backup text here", "", 'placeholder="{&quot;format&quot;:&quot;ppop-library&quot;..." maxlength="3000000"')}<div class="bar"><button>Restore from pasted text</button></div></form>`;
   if (t === "playlists" && plid) {
     const pl = playlistOf(plid); if (!pl) return notFound();
     const list = libraryVideos(`l:pl:${plid}`), from = { artist: "me", group: `l:pl:${plid}`, sort: "latest" };
@@ -1928,6 +1935,61 @@ function newPlaylist(name) {
   if (S.library.playlists.length >= LIB_LIMITS.playlists) { toast(`You can keep up to ${LIB_LIMITS.playlists} playlists.\nDelete one you no longer use first.`); return null; }
   const pl = { id: Math.random().toString(36).slice(2, 10).padEnd(8, "0"), name, items: [] };
   S.library.playlists.push(pl); saveLibrary(); return pl;
+}
+
+/* ----- Library backup: follows + watch history, favorites, watch later, playlists ----- */
+const buildLibraryBackup = () => ({ format: "ppop-library", version: 1, exportedAt: Date.now(), follows: S.follows, library: S.library });
+function cleanBackup(text) {
+  let raw; try { raw = JSON.parse(text); } catch { return null; }
+  if (!raw || raw.format !== "ppop-library" || raw.version !== 1) return null;
+  return { follows: (Array.isArray(raw.follows) ? raw.follows : []).filter(x => typeof x === "string" && /^[\w-]{1,60}$/.test(x)).slice(0, 500), library: cleanLibrary(raw.library) };
+}
+/* Adds the backup to what is already here; nothing is removed. Returns what was added. */
+function restoreBackup(clean) {
+  const added = { follows: 0, history: 0, favorites: 0, later: 0, playlists: 0 };
+  const newFollows = clean.follows.filter(id => !S.follows.includes(id) && artistById(id)), skipped = clean.follows.filter(id => !artistById(id)).length;
+  S.follows = [...S.follows, ...newFollows]; added.follows = newFollows.length;
+  for (const k of ["history", "favorites", "later"]) {
+    const merged = new Map(S.library[k].map(e => [e.id, e]));
+    for (const e of clean.library[k]) { const had = merged.get(e.id); if (!had) added[k]++; if (!had || e.at > had.at) merged.set(e.id, e); }
+    S.library[k] = [...merged.values()].sort((a, b) => b.at - a.at).slice(0, LIB_LIMITS[k]);
+  }
+  for (const pl of clean.library.playlists) {
+    const mine = playlistOf(pl.id);
+    if (mine) { const fresh = pl.items.filter(x => !mine.items.includes(x)); mine.items = [...mine.items, ...fresh].slice(0, LIB_LIMITS.items); added.playlists += fresh.length ? 1 : 0; }
+    else if (S.library.playlists.length < LIB_LIMITS.playlists) { S.library.playlists.push(pl); added.playlists++; }
+  }
+  save("follows"); saveLibrary();
+  return { added, skipped };
+}
+function restoreFromText(text) {
+  if (!text || text.length > 3e6) return toast("That backup is empty or too large.");
+  const clean = cleanBackup(text);
+  if (!clean) return toast("That isn't a PPOP HUB library backup.\nUse text or a file made with \"Copy backup text\" or \"Download backup file\".");
+  const { added, skipped } = restoreBackup(clean), parts = [[added.follows, "followed page"], [added.history, "history entry"], [added.favorites, "favorite"], [added.later, "watch later video"], [added.playlists, "playlist"]]
+    .filter(([n]) => n).map(([n, w]) => count(n, w));
+  rerender();
+  toast(`${parts.length ? "Restored: " + parts.join(", ") + "." : "Nothing new: you already had everything in that backup."}${skipped ? `\n${count(skipped, "followed page")} in the backup don't exist on this site, so they were skipped.` : ""}`);
+}
+
+/* ----- Following feed: new videos from the pages you follow, and what is coming up from them ----- */
+let feedSeen = null; // when you last opened the feed, kept for this visit so the "NEW" marks stay while you read
+const followSeen = () => Number(store.get("followSeen", 0)) || 0;
+/* Following a group also follows its member pages. */
+const followedIds = () => new Set([...S.follows, ...S.follows.flatMap(id => allMembersOf(id).map(m => m.id))]);
+const feedList = lib => { const ids = followedIds(); return lib.all.filter(v => ids.has(whoOf(v).id)); };
+function viewFollowing() {
+  if (feedSeen === null) feedSeen = followSeen();
+  const lib = buildLibrary(), followed = pageOrder().filter(a => S.follows.includes(a.id)), ids = followedIds();
+  if (!followed.length) return `${heading("Following")}${notice()}${emptyNote("You aren't following anyone yet.\nOpen an artist page and press \"☆ Follow\". Their new videos and premieres will show up here.")}<p><a class="button" href="#/artists">Browse artists →</a></p>`;
+  store.set("followSeen", Date.now());
+  const list = feedList(lib), fresh = feedSeen ? list.filter(v => v.pub > feedSeen).length : 0;
+  const stamps = new Map(list.map(v => [v.id, [feedSeen && v.pub > feedSeen ? "NEW" : "", v.pub ? ago(v.pub) : ""].filter(Boolean).join(" · ")]));
+  return `${heading("Following")}${notice()}${people(followed)}
+    <p class="muted">${feedSeen ? (fresh ? `${count(fresh, "new video")} since you last looked.` : "Nothing new since you last looked.") : "This is your first look. New videos will be marked next time."}</p>
+    ${soonStrip(lib, v => ids.has(whoOf(v).id), "Coming up from your artists")}
+    <h2>Latest from your artists</h2>
+    ${list.length ? `${videoList(list.slice(0, shown), { artist: true, stamps })}${showMore(list.length)}` : emptyNote("No videos from the pages you follow yet.")}`;
 }
 
 /* ----- managing channels ----- */
@@ -2039,7 +2101,7 @@ let lastPath = "", lastPlace = "";
 const ICONS = { home: "M3 11l9-8 9 8M5 10v10h5v-6h4v6h5V10", videos: "M3 5h18v14H3zM10 9l5 3-5 3z", explore: "M12 3a9 9 0 100 18 9 9 0 000-18zM15.5 8.5l-2 5-5 2 2-5z",
   charts: "M5 20V10M12 20V4M19 20v-7", calendar: "M4 6h16v14H4zM4 10h16M8 3v4M16 3v4", library: "M5 4h14v16H5zM9 4v16M13 9h3M13 13h3", search: "M11 4a7 7 0 100 14 7 7 0 000-14zM21 21l-5-5",
   artists: "M9 11a3 3 0 100-6 3 3 0 000 6zM3 20c0-3.5 2.7-6 6-6s6 2.5 6 6M16 11a2.5 2.5 0 100-5M17 14c2.5.3 4 2.3 4 5", manage: "M4 6h16M4 12h16M4 18h10", settings: "M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M8 15v4" };
-const NAV_ACTIVE = { "": "home", videos: "videos", watch: "videos", explore: "explore", companies: "explore", charts: "charts", calendar: "calendar", library: "library", search: "search",
+const NAV_ACTIVE = { "": "home", videos: "videos", watch: "videos", explore: "explore", companies: "explore", charts: "charts", calendar: "calendar", library: "library", following: "library", search: "search",
   playlist: "artists", artists: "artists", artist: "artists", collection: "artists", collections: "artists", manage: "manage", settings: "settings" };
 function navHtml(page) {
   const here = Object.hasOwn(NAV_ACTIVE, page || "") ? NAV_ACTIVE[page || ""] : "";
@@ -2060,7 +2122,7 @@ function route() {
   $("#theme").textContent = document.documentElement.dataset.theme === "dark" ? "Light mode" : "Dark mode";
   if (loading) { $("#app").innerHTML = "<p>Loading the catalog...</p>"; return; }
   const screens = {
-    "": viewHome, library: () => viewLibrary(a, b), search: () => viewSearch(parseSearch(path.slice(2))), playlist: () => viewPlaylist(a, b), companies: viewCompanies, artists: () => viewArtists(a), artist: () => viewChannel(a, b, c), collection: () => viewCollection(a, b), collections: () => viewCollections(a),
+    "": viewHome, following: viewFollowing, library: () => viewLibrary(a, b), search: () => viewSearch(parseSearch(path.slice(2))), playlist: () => viewPlaylist(a, b), companies: viewCompanies, artists: () => viewArtists(a), artist: () => viewChannel(a, b, c), collection: () => viewCollection(a, b), collections: () => viewCollections(a),
     videos: () => viewVideos(a, b), calendar: () => viewCalendar(a, b, c), explore: viewExplore, charts: () => viewCharts(a),
     watch: () => viewWatch(a, b, c, d), manage: () => a === "edit" ? viewEdit(b) : viewManage(), settings: viewSettings
   };
@@ -2316,6 +2378,9 @@ document.addEventListener("click", e => {
   }
   else if (act === "slide") { heroIndex = +el.dataset.n || 0; rerender(); }
   else if (act === "showmore") { shown += MORE; rerender(); }
+  else if (act === "libdownload") { downloadJson(buildLibraryBackup(), "ppop-library-backup.json", false); toast("Saved ppop-library-backup.json.\nKeep it somewhere safe, or open it on another device with \"Choose a backup file\"."); }
+  else if (act === "libcopy") { navigator.clipboard.writeText(JSON.stringify(buildLibraryBackup())).then(() => toast("Backup text copied.\nOn your other device, open Library > Backup and paste it into the box."), () => toast("Copying was blocked.\nUse \"Download backup file\" instead.")); }
+  else if (act === "libfile") $("#libfile").click();
   else if (act === "follow") { S.follows = S.follows.includes(id) ? S.follows.filter(x => x !== id) : [...S.follows, id]; save("follows"); rerender(); }
   else if (act === "remove") removeArtist(id);
   else if (act === "rmcompany") removeCompanyLink(id);
@@ -2355,7 +2420,8 @@ document.addEventListener("submit", e => {
   if (form.dataset.form === "search") { const q = String(new FormData(form).get("q") || "").trim(); location.hash = q ? searchLink({ q }) : "#/search"; return; }
   if (busy) return;
   const fields = Object.fromEntries(new FormData(form));
-  if (form.dataset.form === "feedback") {
+  if (form.dataset.form === "libpaste") restoreFromText(String(fields.text || "").trim());
+  else if (form.dataset.form === "feedback") {
     const raw = String(fields.url || "").trim(), url = cleanFeedbackUrl(raw);
     if (raw && !url) return toast("That doesn't look like a web address.\nPaste the whole link, starting with https://");
     keepSnapshot(); S.site = { feedbackUrl: url }; save("site"); schedulePublish(); rerender();
@@ -2396,6 +2462,10 @@ document.addEventListener("change", async e => {
     const vid = el.dataset.cat, v = buildLibrary().byId.get(vid); if (!v) return;
     if (el.value === classify(v)) delete S.overrides[vid]; else S.overrides[vid] = { cat: el.value }; // choosing the automatic one removes the correction
     save("overrides"); keepSnapshot(); invalidate(); rerender();
+  } else if (el.id === "libfile") {
+    const file = el.files?.[0]; el.value = ""; if (!file) return;
+    if (file.size > 3e6) return toast("That file is too large to be a library backup.");
+    restoreFromText(await file.text());
   } else if (el.id === "snapfile") {
     const file = el.files?.[0]; el.value = ""; if (!file || busy) return;
     let clean = null;
