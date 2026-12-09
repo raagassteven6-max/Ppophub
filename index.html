@@ -217,6 +217,8 @@ a.thumb:hover { transform: translate(-2px, -2px) rotate(-.6deg); box-shadow: 7px
 .chart { list-style: none; padding: 0; margin: 14px 0; display: grid; gap: 14px; }
 .chart li { display: grid; grid-template-columns: 64px 128px minmax(0, 1fr); gap: 14px; align-items: center; padding: 10px 14px; background: var(--panel); border: 3px solid var(--line); border-radius: 16px; box-shadow: 4px 4px 0 var(--sh); }
 .chart.board li { grid-template-columns: 64px 48px minmax(0, 1fr); }
+details.method { margin: 14px 0; padding: 10px 14px; border: 3px solid var(--line); border-radius: 16px; background: var(--panel); }
+details.method summary { cursor: pointer; font-weight: 700; }
 .chart .rank { font: 400 38px/1 var(--display); color: var(--pink); text-align: center; text-shadow: 2px 2px 0 var(--line); }
 .chart li:nth-child(1) .rank { color: var(--yellow); } .chart li:nth-child(2) .rank { color: var(--cyan); }
 .chart .thumb { box-shadow: 2px 2px 0 var(--sh); border-width: 2px; }
@@ -305,6 +307,7 @@ button.link:hover:not(:disabled) { transform: none; box-shadow: none; text-decor
         <a href="https://www.youtube.com/t/terms" target="_blank" rel="noopener">YouTube Terms of Service</a> ·
         <a href="https://policies.google.com/privacy" target="_blank" rel="noopener">Google Privacy Policy</a></p>
       <p id="snapnote" class="muted"></p>
+      <p id="feedback" hidden></p>
       <p>&copy; 2026 All rights reserved. Developed by Steven Edward R.</p>
     </footer>
   </div>
@@ -418,6 +421,7 @@ const store = {
 };
 const S = {
   settings: { apiKey: "", autoNext: true, ...store.get("settings", {}) },
+  site: { feedbackUrl: "", ...store.get("site", {}) }, // owner's public site details, published with the catalog
   library: { history: [], favorites: [], later: [], playlists: [] }, // watch history, favorites, watch later, your playlists (this browser only)
   companies: [],                         // company and label links: { name, parent } (a sub-label names the company it is part of)
   artists: [],                           // your channel and member pages, with the details you typed (never expires)
@@ -1081,8 +1085,9 @@ function buildSnapshot() {
     for (const [vid, v] of Object.entries(cat.videos)) videos[vid] = { ...v, d: (v.d || "").slice(0, 300) };
     catalog[id] = { ...cat, videos };
   }
-  return { format: "ppop-catalog", version: 2, exportedAt: Date.now(), artists: S.artists, companies: S.companies, catalog, overrides: S.overrides };
+  return { format: "ppop-catalog", version: 2, exportedAt: Date.now(), artists: S.artists, companies: S.companies, catalog, overrides: S.overrides, site: S.site };
 }
+const cleanFeedbackUrl = u => typeof u === "string" && u.length <= 300 && /^https:\/\/[^\s"'<>]+$/.test(u.trim()) ? u.trim() : "";
 function cleanSnapshot(snap) {
   if (!snap || snap.format !== "ppop-catalog" || ![1, 2].includes(snap.version) || !snap.catalog || typeof snap.catalog !== "object") return null;
   const time = v => Number.isFinite(+v) && +v > 0 ? +v : 0;
@@ -1117,13 +1122,15 @@ function cleanSnapshot(snap) {
   const overrides = {};
   for (const [id, o] of Object.entries(snap.overrides || {})) if (VID_RE.test(id) && Object.hasOwn(CATEGORIES, o?.cat)) overrides[id] = { cat: o.cat };
   const companies = snap.version === 2 && Array.isArray(snap.companies) ? cleanCompanies(snap.companies) : null;
-  return { artists, companies, catalog, overrides, exportedAt: time(snap.exportedAt) };
+  const site = snap.site && typeof snap.site === "object" ? { feedbackUrl: cleanFeedbackUrl(snap.site.feedbackUrl) } : null; // older files have none
+  return { artists, companies, catalog, overrides, site, exportedAt: time(snap.exportedAt) };
 }
 /* persist=false: visitor view, kept in memory only. persist=true: owner import. */
 function applySnapshot(c, persist) {
   // Your own saved channel list wins over the published one while you are only viewing.
   if (c.artists && (persist || !Array.isArray(store.get("artists", null)))) S.artists = c.artists;
   if (c.companies && (persist || !Array.isArray(store.get("companies", null)))) S.companies = c.companies;
+  if (c.site && (persist || !store.get("site", null))) S.site = c.site;
   const catalog = {};
   for (const a of channels()) { // an import keeps your saved videos for channels the file doesn't cover
     const found = [c.catalog[a.id], persist ? S.catalog[a.id] : null].find(x => x && sameChannel(x.handle, a.channel));
@@ -1131,14 +1138,14 @@ function applySnapshot(c, persist) {
   }
   S.catalog = catalog; S.snapshotAt = persist ? 0 : c.exportedAt;
   S.overrides = persist ? c.overrides : { ...c.overrides, ...S.overrides }; // when only viewing, your own corrections win
-  if (persist) { save("artists"); save("companies"); save("catalog"); save("overrides"); }
+  if (persist) { save("artists"); save("companies"); save("catalog"); save("overrides"); save("site"); }
   invalidate();
 }
 /* Called before you change anything while viewing the published file: from then on it is this browser's own
    data, so the channel list and corrections that came with it are saved too. */
 function keepSnapshot() {
   if (!S.snapshotAt) return;
-  S.snapshotAt = 0; save("artists"); save("companies"); save("catalog"); save("overrides");
+  S.snapshotAt = 0; save("artists"); save("companies"); save("catalog"); save("overrides"); save("site");
 }
 let loading = false;
 const hasLocalCatalog = () => Object.values(S.catalog).some(c => Object.keys(c.videos || {}).length);
@@ -1571,6 +1578,45 @@ function viewExplore() {
 /* ----- Charts: playful rankings from the view counts saved at the last sync ----- */
 const CHART_TABS = { all: "All", mv: "Music videos", performance: "Performances", short: "Shorts" };
 const TIERS = [[1e8, "100M"], [5e7, "50M"], [1e7, "10M"], [5e6, "5M"], [1e6, "1M"]];
+/* ----- Charts v2: weekly momentum -----
+   Both boards use the weekly gain from the saved view-count readings (weeklyGain), never the lifetime total.
+   Settings are in one place so the method note and the maths can't drift apart. */
+const PULSE = { floor: 50, cap: 10, minGain: 100, minAge: 3, minOthers: 2, heatTau: 45, heatMaxAge: 120, show: 10 };
+const median = list => { const a = [...list].sort((x, y) => x - y), m = a.length >> 1; return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2; };
+function weeklyBoards(pool) {
+  const rows = pool.map(v => ({ v, g: weeklyGain(v) })).filter(r => r.g), byAct = new Map();
+  for (const r of rows) { const k = whoOf(r.v).id; (byAct.get(k) || byAct.set(k, []).get(k)).push(r); }
+  const age = v => (v.vt - v.pub) / 864e5;
+  const rising = [], heat = [];
+  for (const r of rows) {
+    const { v, g } = r, others = byAct.get(whoOf(v).id).filter(o => o !== r).map(o => o.g.perDay), g7 = g.perDay * 7;
+    if (age(v) >= PULSE.minAge && g.gain >= PULSE.minGain && others.length >= PULSE.minOthers)
+      rising.push({ v, g, score: Math.min(PULSE.cap, g.perDay / Math.max(median(others), PULSE.floor)), g7 });
+    if (age(v) > 0 && age(v) <= PULSE.heatMaxAge && g.gain > 0)
+      heat.push({ v, g, score: Math.log10(1 + g7) - age(v) / PULSE.heatTau, g7, age: age(v) });
+  }
+  const by = (a, b) => b.score - a.score || b.g.gain - a.g.gain; // ties (common at the cap) go to the bigger gain
+  return { rows, rising: rising.sort(by).slice(0, PULSE.show), heat: heat.sort(by).slice(0, PULSE.show), asOf: Math.max(0, ...rows.map(r => r.v.vt)) };
+}
+const boardRow = (v, rank, line) => `<li><span class="rank">${rank}</span><a class="thumb" href="${esc(watchLink(v.id))}" tabindex="-1">${v.th ? `<img loading="lazy" src="${esc(v.th)}" alt="">` : ""}</a>
+  <div class="info"><a href="${esc(watchLink(v.id))}">${esc(v.t)}</a><div class="muted">${esc(whoOf(v).name)} · ${line}</div></div></li>`;
+const methodNote = asOf => `<details class="method"><summary>How these two charts are calculated</summary>
+  <p>Weekly gain is the difference between YouTube's latest view count for a video and an earlier reading at least 5.5 days older, which this site saves${asOf ? ` (latest reading: ${new Date(asOf).toLocaleDateString()})` : ""}. Each video keeps only a few readings from the last 28 days, because YouTube requires stored statistics to be refreshed or deleted within 30 days.</p>
+  <p><b>Rising Pulse</b> compares a video's views per day with the usual pace of the same artist's other videos (their median). So a small group's surge counts as much as a big group's. The usual pace is never counted below ${PULSE.floor} views a day, a score is capped at ${PULSE.cap}×, and a video needs to be ${PULSE.minAge}+ days old, to have gained ${PULSE.minGain}+ views, and to have ${PULSE.minOthers}+ other videos from the same artist with readings.</p>
+  <p><b>Fresh Heat</b> = log10(1 + views gained in 7 days) minus age in days ÷ ${PULSE.heatTau}. New releases get a head start that fades, so a big first day cannot stay on top forever. Only videos up to ${PULSE.heatMaxAge} days old are listed.</p>
+  <p>These are fan calculations, not official charts, and not endorsed by YouTube or any label. The view counts shown are exactly what YouTube reported. The settings are a first version and may change; any change will be noted here. Views can be inflated by anyone, so read the ranking as a conversation starter, not a verdict.</p></details>`;
+const signed = n => "+" + fmtViews(n);
+function weeklyChartsHtml(pool) {
+  const b = weeklyBoards(pool);
+  const wait = `<p class="muted">Not enough history yet: ${b.rows.length} of ${count(pool.length, "video")} have a week of readings.\nThe daily autopilot adds one reading a day, so the first results appear about a week after it starts.</p>`;
+  const rise = b.rising.length ? `<ol class="chart">${b.rising.map((r, i) => boardRow(r.v, i + 1, `<b>${r.score.toFixed(1)}× its usual pace</b> · ${signed(r.g.gain)} in ${Math.round(r.g.days)} days · ${fmtViews(r.v.vc)} views total`)).join("")}</ol>`
+    : b.rows.length ? `<p class="muted">Nothing qualifies yet. Each artist needs at least ${PULSE.minOthers + 1} videos with a week of readings.</p>` : wait;
+  const hot = b.heat.length ? `<ol class="chart">${b.heat.map((r, i) => boardRow(r.v, i + 1, `<b>${signed(r.g7)} this week</b> · ${Math.round(r.age)} days old · ${fmtViews(r.v.vc)} views total`)).join("")}</ol>`
+    : b.rows.length ? `<p class="muted">No video under ${PULSE.heatMaxAge} days old has a week of readings yet.</p>` : wait;
+  return `<h2>Rising Pulse</h2><p class="muted">Videos pulling far above their artist's usual pace this week.</p>${rise}
+    <h2>Fresh Heat</h2><p class="muted">The hottest new releases this week.</p>${hot}${methodNote(b.asOf)}`;
+}
+
 function viewCharts(tab) {
   const t = Object.hasOwn(CHART_TABS, tab) ? tab : "all", lib = buildLibrary();
   const pool = lib.all.filter(v => v.vc > 0 && (t === "all" ? v.category !== "short" : v.category === t));
@@ -1583,6 +1629,7 @@ function viewCharts(tab) {
   const board = acts().map(a => { const mine = (lib.byArtist.get(a.id) || []).filter(v => v.category !== "short" || t === "short");
     return { a, total: mine.reduce((n, v) => n + v.vc, 0), n: mine.length, best: [...mine].sort((x, y) => y.vc - x.vc)[0] }; }).filter(x => x.total > 0).sort((x, y) => y.total - x.total);
   return `${heading("Charts")}${tabs}${note}
+    ${weeklyChartsHtml(pool)}
     <h2>Top videos</h2><ol class="chart">${top.map((v, i) => chartRow(v, i + 1)).join("")}</ol>
     ${hot.length ? `<h2>Hot right now</h2><p class="muted">The most viewed uploads from the last 90 days.</p><ol class="chart">${hot.map((v, i) => chartRow(v, i + 1)).join("")}</ol>` : ""}
     ${tiers.length ? `<h2>Milestone club</h2>${tiers.map(x => `<div class="tier"><span class="big">${x.label}+ views</span> <span class="muted">${count(x.list.length, "video")}</span>
@@ -1966,6 +2013,9 @@ function viewSettings() {
     <p>YouTube API key (saved only in this browser)</p>
     <div class="bar"><input id="key" type="password" autocomplete="off" aria-label="YouTube API key" value="${esc(S.settings.apiKey)}" placeholder="AIza..."><button data-act="savekey" ${off()}>Save key</button></div>
     ${isAdmin() ? `<p><a class="button" href="#/manage">Manage channels →</a></p>
+      <h2>Feedback link</h2>
+      <p class="muted">Paste the address of a Google Form (or any web form). A "Send feedback" link then shows in the footer for every visitor, after the next publish.\nLeave it empty to hide the link.</p>
+      <form data-form="feedback" class="field-list"><fieldset>${input("url", "Feedback form address", S.site.feedbackUrl || "", 'placeholder="https://forms.gle/..." autocomplete="off" maxlength="300"')}<div class="bar"><button>Save feedback link</button></div></fieldset></form>
       <h2>Publish to GitHub</h2>
       <p class="muted">With a GitHub token, this page updates ${esc(g.path)} in your repository by itself after you add, edit or remove channels and after each sync, so you never upload the file by hand.\nCreate a "fine-grained personal access token" on GitHub (Settings, Developer settings), limited to this one repository, with the repository permission "Contents: Read and write". The token is saved only in this browser and is never put in the exported file.</p>
       <form data-form="github" class="field-list"><fieldset ${publishing ? "disabled" : ""}>
@@ -2019,6 +2069,7 @@ function route() {
   } catch (e) { console.error(e); $("#app").innerHTML = emptyNote("This page could not be displayed.\nGo back home and try again."); }
   const box = $("#q"); if (box && document.activeElement !== box) box.value = page === "search" ? parseSearch(path.slice(2)).q : "";
   addPasteButtons();
+  const fb = $("#feedback"); fb.hidden = !S.site.feedbackUrl; fb.innerHTML = S.site.feedbackUrl ? `<a href="${esc(S.site.feedbackUrl)}" target="_blank" rel="noopener">Send feedback or suggest an artist</a>` : "";
   $("#snapnote").textContent = S.snapshotAt ? `Catalog published ${new Date(S.snapshotAt).toLocaleDateString()}.` : "";
 }
 /* Paste buttons: every text box gets one, so nothing on the site needs typing. */
@@ -2304,7 +2355,13 @@ document.addEventListener("submit", e => {
   if (form.dataset.form === "search") { const q = String(new FormData(form).get("q") || "").trim(); location.hash = q ? searchLink({ q }) : "#/search"; return; }
   if (busy) return;
   const fields = Object.fromEntries(new FormData(form));
-  if (form.dataset.form === "github") saveGithub();
+  if (form.dataset.form === "feedback") {
+    const raw = String(fields.url || "").trim(), url = cleanFeedbackUrl(raw);
+    if (raw && !url) return toast("That doesn't look like a web address.\nPaste the whole link, starting with https://");
+    keepSnapshot(); S.site = { feedbackUrl: url }; save("site"); schedulePublish(); rerender();
+    toast(url ? "Feedback link saved." : "Feedback link removed.");
+  }
+  else if (form.dataset.form === "github") saveGithub();
   else if (form.dataset.form === "add") addChannels(fields);
   else if (form.dataset.form === "onlabel") addOnLabel(fields);
   else if (form.dataset.form === "member") addMember(fields);
